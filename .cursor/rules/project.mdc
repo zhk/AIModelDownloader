@@ -1,0 +1,15 @@
+---
+description: AIModelDownloader 项目规则（C++20 + 纯 Win32，无第三方库）
+globs: ["src/**", "res/**", "tools/**", "*.ps1", "*.md", "CMakeLists.txt"]
+alwaysApply: true
+---
+
+先完整阅读仓库根目录的 [`AGENTS.md`](../../AGENTS.md) 并遵守。要点：
+
+- 只用 C++20 + Windows 自带 API（WinHTTP / bcrypt / Win32 公共控件）。**不要引入第三方库**，不要加 manifest 或 .rc 界面资源（视觉样式靠 `src/gui.cpp` 里的 `#pragma comment(linker, "/manifestdependency:…Common-Controls v6…")`）。
+- 构建：`.\build.ps1` → `build\amdl.exe`（控制台）+ `build\amdlg.exe`（GUI）。MSVC 必须 `/utf-8`；GUI 需 `/DUNICODE /D_UNICODE` 且链接 `winhttp bcrypt comctl32 shell32 user32 gdi32 ole32`。
+- 测试：`.\test-cli.ps1`、`.\test-gui.ps1`。改完必须跑，并用退出码 / sha256 / 控件枚举等实测数据汇报。
+- 编辑约束：**不要用 PowerShell 读写 `.cpp` / `.h`**（GBK 会破坏 UTF-8 中文）；含中文的 `.ps1` 必须 UTF-8 带 BOM。
+- Shell：PowerShell 5.1，不支持 `&&`；字符串里不要出现中文智能引号。
+- GUI：控件 ID 只追加不插队；`--autostart` / `--exit-done` 下不得弹模态框；下载在 `std::thread`，UI 用定时器读 `Engine::snapshot`。
+- 退出码：`0` 成功 / `1` 有失败 / `130` 已取消（可续传）。测试产物只写临时目录。

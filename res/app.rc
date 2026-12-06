@@ -1,0 +1,35 @@
+// app.rc - 图标与版本信息（amdl.exe / amdlg.exe 共用）
+// 生成图标: powershell -File tools\make-icon.ps1   （会重写 res\app.ico）
+// 编译: rc.exe /fo app.res res\app.rc   （build.ps1 与 CMake 都会自动处理）
+// 注意：本文件保持纯 ASCII，避免 rc.exe 的代码页问题。
+
+#include "resource.h"
+#include <winver.h>
+
+IDI_APPICON ICON "app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "FileDescription", "AI Model Downloader (multi-site chunked download)"
+            VALUE "FileVersion", "1.1.0.0"
+            VALUE "InternalName", "amdl"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Zhang Kun. MIT License."
+            VALUE "ProductName", "AIModelDownloader"
+            VALUE "ProductVersion", "1.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

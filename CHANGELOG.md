@@ -1,0 +1,51 @@
+# 更新日志
+
+格式参考 Keep a Changelog；版本号只在功能里程碑处递增。
+
+## [1.1.0] - 2026-12-06
+
+### 新增
+
+- **Win32 图形界面版 `amdlg.exe`**：与控制台版共用下载引擎，原生控件（多行模型框、目录框 + `浏览…` + `打开目录`、
+  线程/分块/停止秒/过滤/token、站点勾选、总进度条 + 状态栏、文件列表、分块列表（含来源站点）、日志窗格），
+  菜单 `文件/下载/视图/帮助`，Per-Monitor v2 DPI 缩放，下载跑在 `std::thread`，停止用原子取消标志。
+- **自动记住下载目录与模型**：目录变化 / 参数失焦 / 勾选 / 开始下载 / 关窗时自动写回 `settings.ini`；
+  新增 `recent_dirs`（最近 8 个目录，`|` 分隔）与 `last_models`（上次模型）；下次启动自动回填。
+  新增 `最近…` 按钮与 `文件 → 最近下载目录…` 菜单（含“清除最近记录”）。
+- **HF token 保护**：只有用户在 token 框里改过时才落盘；从 `HF_TOKEN` 环境变量读到的值不会写进 `settings.ini`。
+- **应用程序图标与版本信息**：`tools\make-icon.ps1` 用 GDI+ 程序化生成 `res\app.ico`（16/20/24/32/48/64/128/256），
+  `res\app.rc` + `res\resource.h` 提供图标与 `VS_VERSION_INFO`；MSVC / clang / CMake 三条编译路径都会链接资源。
+- **控制台 `--init` 改为写出当前设置**（含命令行覆盖值），GUI 的“保存设置”写出的也是界面上生效的值；
+  新增 `Config::toText()`。
+- **构建脚本支持两个目标**：`build.ps1` 一次产出 `amdl.exe` + `amdlg.exe`，新增 `-Gui` / `-ConsoleOnly` / `-OutDir`；
+  `CMakeLists.txt` 拆出 `AMDL_CORE` 并新增 `amdlg`（WIN32）。
+- **自测脚本**：`test-gui.ps1`（控件枚举 / 模拟点击 / 停止+续传 / 自动保存项检查 / `-InspectOnly` / `-Shot` 截图）、
+  `test-cli.ps1`（帮助、`--init`、下载 + sha256、跳过、`--list`、`--info`、错误路径、`--tree`、自定义站点、`-ResumeTest`）。
+- **文档**：`AGENTS.md`（跨机器 / 跨 AI 的代理工作说明）、`CLAUDE.md`、`GEMINI.md`、`.cursor/rules/project.mdc`、
+  `.github/copilot-instructions.md`、`docs/BUILD.md`、`docs/TESTING.md`、本文件。
+- **LICENSE**：MIT，Copyright (c) 2026 Zhang Kun；`res\app.rc` 的 `LegalCopyright` 同步，版本号升到 `1.1.0.0`。
+
+### 修复
+
+- `Config::saveTo` 之前固定写出默认模板，导致 GUI “保存设置”存不下界面上的实际值。
+- `CMakeLists.txt` 里目标名拼错（`amd`），CMake 无法配置。
+- GUI 日志窗格受 EDIT 控件默认文本上限限制 → 提高上限并在超限时裁剪开头，保证新日志始终可见。
+- 解析阶段点“停止”被当成失败（退出码 1）→ 正确返回 130 并提示可续传。
+- 分块列表默认无选中行 → 自动选中正在下载的文件，分块进度立即可见。
+- `--autostart` / `--exit-done` 下模型为空会弹模态框（自动化脚本被卡死）→ 改为记日志并以退出码 1 结束。
+- `build.ps1` 中资源路径变量在函数内赋值成了局部变量，导致图标资源其实没链接进 exe（改 `$script:`）。
+- `res\app.rc` 关键字 `FILEFLAGMASK` 写法错误（应为 `FILEFLAGS`）；GUI 弹出菜单误用 Win32s 时代的
+  `TrackPopupMenu` 7 参签名（改 `TrackPopupMenuEx`）。
+
+## [1.0.0] - 2026-12-06
+
+### 新增
+
+- 控制台版 `amdl.exe`：多站点（hf / hf-mirror / modelscope + 自定义 `site.*`）轮转分块下载、
+  多线程、断点续传（`.part` + `.state`）、站点 sha256 校验、ANSI/VT 实时界面（文件与每个分块的进度）。
+- 输入形式：`org/仓库/文件`、`org/仓库`、`org/仓库/*.gguf` 通配符、直接 URL、`仓库@rev/文件`。
+- 选项：`-o/-t/-c/-s/-i/-r/-f/--rev/--token/--tree/--force/--no-resume/--no-verify/--max-time/--list/--info/`
+  `--init/--config/--ascii/--ui/--no-ui/--no-color/--yes/--log`；无参数时进入交互模式。
+- 底层模块：`util`（UTF-8/宽字符、路径、原子写、格式化）、`json`、`http`（WinHTTP：HTTPS/Range/重试/代理）、
+  `log`、`config`、`sites`、`download`（引擎与快照接口）。
+- 构建：`build.ps1`（MSVC 优先，失败自动改用 clang++）与 `CMakeLists.txt`；`/MT` 静态 CRT，单文件 exe。

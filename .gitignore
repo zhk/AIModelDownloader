@@ -1,0 +1,10 @@
+build/
+build_cmake/
+build_clang/
+out/
+*.obj
+*.pdb
+*.exe
+models/
+settings.ini
+*.log

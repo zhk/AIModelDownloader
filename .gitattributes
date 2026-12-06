@@ -1,0 +1,18 @@
+# 统一换行符，避免不同机器 / 不同工具（git autocrlf、编辑器）互相改写。
+# 源码与脚本在仓库里一律存 LF；签出时也保持 LF（PowerShell / MSVC / rc.exe 都能处理 LF）。
+* text=auto eol=lf
+
+# 二进制
+*.png binary
+*.ico binary
+*.exe binary
+*.obj binary
+*.res binary
+*.pdb binary
+
+# 明确类型（便于 diff / 语法高亮）
+*.md text
+*.rc text
+*.h text
+*.cpp text
+*.ps1 text

@@ -1,0 +1,166 @@
+﻿# test-gui.ps1 - 图形界面自检：控件枚举 / 按钮消息 / 日志窗格 / 保存设置 / 停止+断点续传
+# 用法: .\test-gui.ps1                 完整流程（下载->停止->续传->校验）
+#       .\test-gui.ps1 -InspectOnly    只枚举控件并打印全部子控件
+param(
+  [string]$Exe = '',
+  [string]$Tmp = '',
+  [string]$Shot = '',
+  [string]$Spec = 'Xenova/bert-base-uncased/onnx/model.onnx',
+  [switch]$InspectOnly
+)
+$ErrorActionPreference = 'Stop'
+if ($Exe -eq '') { $Exe = Join-Path $PSScriptRoot 'build\amdlg.exe' }
+if ($Tmp -eq '') { $Tmp = Join-Path $env:TEMP 'amdl-gui-test' }
+New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class W {
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lp);
+  public delegate bool EnumProc(IntPtr h, IntPtr lp);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLengthW(IntPtr h);
+  public static string Cls(IntPtr h) { var sb = new StringBuilder(256); GetClassNameW(h, sb, 256); return sb.ToString(); }
+  public static string Txt(IntPtr h) { var sb = new StringBuilder(4096); GetWindowTextW(h, sb, 4096); return sb.ToString(); }
+  public static int Len(IntPtr h) { return GetWindowTextLengthW(h); }
+  public static List<IntPtr> Kids(IntPtr p) { var l = new List<IntPtr>(); EnumChildWindows(p, (h, lp) => { l.Add(h); return true; }, IntPtr.Zero); return l; }
+  public static long Send(IntPtr h, uint msg, int w, int l) { return SendMessageW(h, msg, (IntPtr)w, (IntPtr)l).ToInt64(); }
+  public static void Click(IntPtr top, int id) { PostMessageW(top, 0x0111, (IntPtr)id, IntPtr.Zero); }   // WM_COMMAND
+}
+'@
+
+function Get-Kids([IntPtr]$hwnd) {
+  $out = @()
+  foreach ($h in [W]::Kids($hwnd)) { $out += [pscustomobject]@{ H = $h; Cls = [W]::Cls($h); Id = [W]::GetDlgCtrlID($h); Text = [W]::Txt($h) } }
+  return $out
+}
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class G {
+  public struct RECT { public int left, top, right, bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  public static int[] Rect(IntPtr h) {
+    RECT r;
+    if (!GetWindowRect(h, out r)) return new int[0];
+    return new int[] { r.left, r.top, r.right, r.bottom };
+  }
+}
+'@
+function Save-Shot([IntPtr]$hwnd, [string]$png) {
+  $r = [G]::Rect($hwnd)
+  if (-not $r -or $r.Count -lt 4) { Write-Host '  取窗口矩形失败'; return }
+  $w = [int]$r[2] - [int]$r[0]; $h = [int]$r[3] - [int]$r[1]
+  $bmp = New-Object System.Drawing.Bitmap($w, $h)
+  $gr = [System.Drawing.Graphics]::FromImage($bmp)
+  $gr.CopyFromScreen([int]$r[0], [int]$r[1], 0, 0, $bmp.Size)
+  $bmp.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+  $gr.Dispose(); $bmp.Dispose()
+  Write-Host "  已截图: $png  ($w x $h)"
+}
+
+# 控件 ID -> 含义
+$idMap = @{ 1001 = '模型输入框'; 1002 = '下载目录'; 1003 = '浏览'; 1004 = '打开目录'; 1005 = '线程数'; 1006 = '分块MB';
+  1007 = '停止秒'; 1008 = '文件过滤'; 1009 = 'token'; 1010 = '开始下载'; 1011 = '停止'; 1012 = '清除列表';
+  1013 = '保存设置'; 1014 = '载入设置'; 1015 = '总进度条'; 1016 = '状态栏'; 1017 = '文件列表'; 1018 = '分块列表';
+  1019 = '日志窗格'; 1100 = '最近目录' }
+
+$LVM_GETITEMCOUNT = 0x1004
+$PBM_GETPOS = 0x0400
+
+if ($InspectOnly) {
+  $p = Start-Process -FilePath $Exe -ArgumentList @('--out', $Tmp) -PassThru
+  Start-Sleep -Seconds 3
+  $hwnd = ([System.Diagnostics.Process]::GetProcessById($p.Id)).MainWindowHandle
+  $kids = Get-Kids $hwnd
+  $kids | Group-Object Cls | ForEach-Object { "控件类 $($_.Name) x $($_.Count)" } | Sort-Object
+  Write-Host '--- 子控件明细 ---'
+  foreach ($k in $kids) {
+    $name = if ($idMap.ContainsKey($k.Id)) { " $($idMap[$k.Id])" } else { '' }
+    "  id=$($k.Id)$name  $($k.Cls)  $($k.Text)"
+  }
+  [W]::Click($hwnd, 2008) | Out-Null  # 视图->清空日志显示（验证菜单消息处理）
+  [W]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
+  if (-not $p.WaitForExit(20000)) { Stop-Process -Id $p.Id -Force }
+  Write-Host "退出码 = $($p.ExitCode)"
+  exit 0
+}
+
+Remove-Item "$Tmp\*" -Force -Recurse -ErrorAction SilentlyContinue
+$cfg = Join-Path $Tmp 'gui-settings.ini'
+$spec = 'Xenova/bert-base-uncased/onnx/model.onnx'
+
+Write-Host "=== 1) 启动界面（预填模型，不自动开始） ==="
+$p = Start-Process -FilePath $Exe -ArgumentList @($spec, '--out', $Tmp, '--config', $cfg, '-c', '4', '-t', '8', '--exit-done') -PassThru
+Start-Sleep -Seconds 3
+$hwnd = ([System.Diagnostics.Process]::GetProcessById($p.Id)).MainWindowHandle
+$kids = Get-Kids $hwnd
+$kids | Group-Object Cls | ForEach-Object { "控件类 $($_.Name) x $($_.Count)" } | Sort-Object
+$byId = @{}
+foreach ($k in $kids) { if ($k.Id -gt 0) { $byId[$k.Id] = $k.H } }
+foreach ($need in @(1001, 1002, 1010, 1011, 1013, 1015, 1016, 1017, 1018, 1019)) {
+  if (-not $byId.ContainsKey($need)) { Write-Host "缺少控件: $need $($idMap[$need])" }
+}
+# 说明：跨进程读 EDIT 内容会被系统屏蔽（返回空），所以只能确认控件存在
+"状态栏初始文本 : " + [W]::Txt($byId[1016])
+# 验证进度条消息通路（跨进程 PBM_GETPOS 会被系统过滤，通常读回 0，仅作记录）
+[W]::Send($byId[1015], 0x0406, 0, 1000) | Out-Null   # PBM_SETRANGE32
+[W]::Send($byId[1015], 0x0401, 555, 0) | Out-Null    # PBM_SETPOS
+"进度条跨进程回读 = $([int][W]::Send($byId[1015], $PBM_GETPOS, 0, 0))  (跨进程读受限，以截图为准)"
+
+Write-Host "=== 2) 点击“保存设置” ==="
+[W]::Click($hwnd, 1013)
+Start-Sleep -Milliseconds 800
+if (Test-Path $cfg) {
+  "已写出: $cfg"
+  Get-Content $cfg -Encoding UTF8 | Select-String -Pattern '^(out_dir|threads|chunk_mb|sites|resume|verify_sha256|max_time_sec)\s*=' | ForEach-Object { "  $_" }
+} else { Write-Host '!! 未写出配置文件' }
+
+Write-Host "=== 3) 点击“开始下载”，轮询界面状态 ==="
+[W]::Click($hwnd, 1010)
+$shotDone = $false
+for ($i = 0; $i -lt 8; $i++) {
+  Start-Sleep -Seconds 2
+  $rows = [int][W]::Send($byId[1017], $LVM_GETITEMCOUNT, 0, 0)
+  $pos = [int][W]::Send($byId[1015], $PBM_GETPOS, 0, 0)
+  $st = [W]::Txt($byId[1016])
+  "  t=$($i*2+2)s 文件行=$rows 进度条=$pos/1000"
+  "    状态栏: $st"
+  if ($Shot -ne '' -and -not $shotDone -and $rows -ge 1 -and $i -ge 3) { Save-Shot $hwnd $Shot; $shotDone = $true }
+}
+if ($Shot -ne '' -and -not $shotDone) { Save-Shot $hwnd $Shot }
+Write-Host "=== 4) 点击“停止” ==="
+[W]::Click($hwnd, 1011)
+if (-not $p.WaitForExit(60000)) { Write-Host '超时未退出'; Stop-Process -Id $p.Id -Force }
+Write-Host "第一次退出码 = $($p.ExitCode)  (期望 130 = 已取消)"
+Get-ChildItem $Tmp | ForEach-Object { "  $($_.Name)  $($_.Length)" }
+$stateName = ($spec -split '/')[-1] + '.state'
+if (Test-Path "$Tmp\$stateName") {
+  $s = Get-Content "$Tmp\$stateName" -Raw
+  Write-Host ('  state: ' + $s.Substring(0, [Math]::Min(140, $s.Length)))
+}
+
+Write-Host "=== 5) 再次启动，从断点续传至完成 ==="
+$p2 = Start-Process -FilePath $Exe -ArgumentList @($spec, '--config', $cfg, '--autostart', '--exit-done') -Wait -PassThru
+Write-Host "第二次退出码 = $($p2.ExitCode)  (期望 0)"
+Get-ChildItem $Tmp | ForEach-Object { "  $($_.Name)  $($_.Length)" }
+$final = Join-Path $Tmp (($spec -split '/')[-1])
+if (Test-Path $final) {
+  $h = ((certutil -hashfile $final SHA256 | Select-Object -Index 1) -replace ' ', '')
+  Write-Host "  最终 sha256: $h"
+}
+Write-Host '=== 6) 检查自动保存的目录/模型（未点“保存设置”也应写入） ==='
+if (Test-Path $cfg) {
+  Get-Content $cfg -Encoding UTF8 | Select-String -Pattern '^(out_dir|recent_dirs|last_models)\s*=' | ForEach-Object { "  $_" }
+} else { Write-Host '!! 未写出配置文件' }
+Write-Host '--- GUI 日志文件 ---'
+if (Test-Path "$Tmp\download.log") { Get-Content "$Tmp\download.log" -Encoding UTF8 | Select-Object -Last 14 }

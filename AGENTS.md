@@ -1,0 +1,149 @@
+# AGENTS.md — 给 AI 编码代理的工作说明
+
+> 本文件是给任意 AI 代理（Claude Code / Codex / Cursor / Copilot / OpenCode 等）和跨机器接手的人看的。
+> 其它入口文件：`CLAUDE.md`、`GEMINI.md`、`.cursor/rules/project.mdc`、`.github/copilot-instructions.md` 都指向本文件。
+> 人类可读的功能说明见 `README.md`；编译排错见 `docs/BUILD.md`；测试细节见 `docs/TESTING.md`。
+
+## 0. 这个项目是什么
+
+Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、`org/仓库/*.gguf`、直接 URL 四种写法，
+从 HuggingFace / hf-mirror / 魔搭 ModelScope 等站点 **多线程 + 分块 + 多站点并行** 下载，支持断点续传与 sha256 校验。
+
+- 纯 C++20，**只用 Windows 自带 API**：WinHTTP + bcrypt + Win32/公共控件。**禁止引入第三方库**（这是项目的核心约束）。
+- 两个可执行文件：
+  - `build\amdl.exe` — 控制台版（ANSI/VT 实时刷新界面）
+  - `build\amdlg.exe` — Win32 GUI 版（原生控件，无 GUI 库；界面不用对话框模板，只有一个很小的
+    `res\app.rc` 放图标与版本信息）
+- 仅支持 Windows 10/11 + x64；没有 Linux/macOS 分支。
+
+## 1. 源码地图
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/util.{h,cpp}` | UTF-8/宽字符转换、路径与字符串工具、原子写文件、格式化（大小/速度/时长） |
+| `src/json.{h,cpp}` | 极简 JSON 解析（站点 API 用） |
+| `src/http.{h,cpp}` | WinHTTP 封装：HTTPS、代理、Range、重试、流式写文件 |
+| `src/log.{h,cpp}` | 线程安全日志，同时进 `download.log` 与界面（`lg::since(seq)` 供界面增量取） |
+| `src/config.{h,cpp}` | `Settings` 结构 + `settings.ini` 读写（`load()` / `toText()` / `sampleText()` / `saveTo()`） |
+| `src/sites.{h,cpp}` | 站点注册表：解析仓库/rev/路径 → 下载 URL；tree/search API；自定义站点（`site.*` 键） |
+| `src/download.{h,cpp}` | 下载引擎 `Engine`：分块调度、多站点轮转、断点续传（`.part` + `.state`）、sha256 校验、`snapshot()` |
+| `src/ui.{h,cpp}` | 控制台界面（ANSI/VT） |
+| `src/main.cpp` | 控制台入口、命令行解析 |
+| `src/gui.cpp` | GUI 入口 `wWinMain`、控件布局、下载线程、250ms 定时刷新 |
+| `res/app.rc`、`res/app.ico`、`res/resource.h` | 图标 + 版本信息（两个 exe 共用）；`IDI_APPICON = 101` |
+| `tools/make-icon.ps1` | 程序化绘制图标（GDI+），生成 `res\app.ico` |
+| `build.ps1` | 主构建脚本（MSVC 优先，失败自动退回 clang++），自动 `rc` 资源 |
+| `CMakeLists.txt` | 同样产出 `amdl` + `amdlg` |
+| `test-gui.ps1` / `test-cli.ps1` | 自动化自检脚本（GUI / 控制台） |
+| `docs/` | 截图与文档 |
+
+## 2. 常用命令
+
+```powershell
+.\build.ps1                     # 产出 build\amdl.exe + build\amdlg.exe（MSVC 优先）
+.\build.ps1 -Gui                # 只编 GUI          -ConsoleOnly 只编控制台
+.\build.ps1 -Clang              # 用 clang++        -Debug 调试编译   -OutDir <目录>
+.\tools\make-icon.ps1           # 重新生成 res\app.ico（改图标时）
+.\test-cli.ps1                  # 控制台版回归（含下载 + sha256 + 断点续传冒烟）
+.\test-gui.ps1                  # GUI 版回归（枚举控件、模拟点击、停止→续传→校验）
+.\test-gui.ps1 -InspectOnly     # 只枚举 GUI 控件（看 ID / 类名 / 文本）
+```
+
+CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config Release`。
+
+自检是否编译成功（也验证图标/版本信息已链接）：
+
+```powershell
+(Get-Item build\amdlg.exe).Length
+[System.Diagnostics.FileVersionInfo]::GetVersionInfo("$PWD\build\amdlg.exe").ProductName  # 应为 AIModelDownloader
+```
+
+## 3. 硬性约定（踩过坑，务必遵守）
+
+### 3.1 文件编码
+
+- **绝不用 PowerShell 读写 `.cpp` / `.h`**（`Set-Content`、`Out-File`、`>` 重定向都会按 GBK 破坏 UTF-8 中文注释）。
+  改源码只能用文本编辑工具（edit/write/apply_patch 之类）。
+- **含中文的 `.ps1` 必须是 UTF-8 带 BOM**，否则 PowerShell 5.1 按 GBK 解析，报错信息会莫名其妙（变量丢失、行号错位）。
+  用 write 工具新建的 `.ps1` 记得补 BOM：
+  ```powershell
+  $b = [IO.File]::ReadAllBytes($f); if ($b[0] -ne 0xEF) { [IO.File]::WriteAllBytes($f, ([byte[]](239,187,191) + $b)) }
+  ```
+- `.md` 文件用 UTF-8（BOM 可有可无）。
+- **换行符**：仓库里有 `.gitattributes`（`* text=auto eol=lf`），源码与脚本统一 LF。别用会把文件转成 CRLF 的命令
+  批量改写源码（例如 `git config core.autocrlf true` 之后重新签出 + 保存）。
+- MSVC 编译**必须** `/utf-8`，否则中文注释触发 C1060/C2001 之类的怪错。
+
+### 3.2 Shell 差异
+
+- 这里的 shell 是 **PowerShell 5.1**：不支持 `&&`（用 `;` 或分两条），需要 cmd 语法时用 `cmd /c "..."`。
+- **不要在命令行字符串里写中文智能引号（“ ”）**：PowerShell 会当字符串定界符，报 `UnexpectedToken`。
+- 中文输出前先 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。
+
+### 3.3 编译细节
+
+- GUI 版需要：`/DUNICODE /D_UNICODE`（否则 `BROWSEINFOW`、`LoadCursorW` 等会走到 ANSI 版报错）、
+  链接 `winhttp bcrypt comctl32 shell32 user32 gdi32 ole32`、`/SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup`。
+- 视觉样式与控件 v6：靠 `src/gui.cpp` 里的 `#pragma comment(linker, "/manifestdependency:...Common-Controls v6...")`，
+  **不要新增 .manifest，也不要用对话框模板 / .rc 搭界面**。`res\app.rc` 只放图标与 `VS_VERSION_INFO`，改图标请走
+  `tools\make-icon.ps1`，不要在 .rc 里加界面资源。
+- `cl` 不要传 `/Fo:"dir\"`（触发 D8003）。`build.ps1` 用 `cd /d <OutDir>` + `/Fe:` 的方式绕开。
+- 资源编译：`rc /fo build\app.res res\app.rc`，需要 SDK 的 `rc.exe`（`build.ps1` 会自动找 vswhere / Windows Kits）。
+  PowerShell 函数里赋值脚本级变量必须用 `$script:name = ...`，否则构建函数看不到（图标曾经因此没链接）。
+- 覆盖 exe 前先杀掉正在运行的 `amdl.exe` / `amdlg.exe`，否则 `LNK1104`。
+
+### 3.4 GUI 相关
+
+- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（1001~1019、1100、菜单 2001~）。新增控件请**追加到枚举末尾**
+  （例如 `IDC_RECENT = 1100`），不要插队，否则测试脚本的映射全部错位。
+- 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。
+- 自动化模式（`--autostart` / `--exit-done`）**不允许弹模态框**（会把脚本卡死），需要报错就走日志 + 退出码。
+- 跨进程读取限制（写测试脚本时必须知道）：
+  - 读不到：另一个进程的 **EDIT** 控件文本（`GetWindowTextW` 返回空）、`PBM_GETPOS`（恒 0）、UIA 找不到经典子控件。
+  - 读得到：STATIC/状态栏文本、`LVM_GETITEMCOUNT`、控件类名与 ID。
+  - 所以“进度条是否前进”只能靠截图（`PrintWindow(hwnd, hdc, 2)`，见 `test-gui.ps1`）。
+
+### 3.5 约定与数据
+
+- **退出码**：`0` 全部完成；`1` 存在失败项/无有效输入；`130` 被取消（可续传）。GUI 的退出码 = 引擎结果码。
+- **断点文件**：下载目录下 `<文件名>.part` + `<文件名>.state`（JSON，记录每块状态）。删掉即从零重下。
+- **日志**：下载目录下的 `download.log`，与界面日志同源。
+- **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 会在目录/参数变化、开始下载、关窗时自动写回
+  （`--config` 指定过就写那个文件，否则写 exe 同目录）。列表型键用 `|` 分隔：`recent_dirs`、`last_models`。
+- **测试用的临时目录**：一律放系统临时目录（例如 `%TEMP%\opencode\amdl-*`），**不要把下载物、日志、exe 写进仓库**。
+  `.gitignore` 已忽略 `build*/`、`*.exe`、`settings.ini`、`*.log`、`models/`。
+- **许可**：MIT（`LICENSE`，Copyright (c) 2026 Zhang Kun）。`res\app.rc` 里的 `LegalCopyright` 要与之一致；
+  该文件保持**纯 ASCII**（rc.exe 的代码页不可控）。版本号同时改 `FILEVERSION`/`PRODUCTVERSION` 与两处字符串，并与 `CHANGELOG.md` 对齐。
+
+## 4. 网络测试基线（用于验证正确性，别改动）
+
+| 目标 | 期望 sha256 |
+| --- | --- |
+| `Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json` | `c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539` |
+| `Qwen/Qwen2.5-0.5B-Instruct/merges.txt` | `599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3` |
+| `Xenova/bert-base-uncased/onnx/model.onnx`（418 MB） | `92b66126e73e6667ef701c253d0a6be8e6709bb6a03436de226b4f64ff3cbf35` |
+
+- 站点列表 API 偶发返回不全（同一 glob 有时 1 个文件、有时 8 个）。出现“文件数不对”先重跑或换 `-s hf-mirror` 再判断是不是代码问题。
+- 测试大文件时加 `--max-time <秒>` 让程序自己停（退出码 130），再用第二次运行验证续传，避免带宽浪费。
+
+## 5. 加功能的惯用位置
+
+- 新站点：`src/sites.cpp` 的内置站点表 + `settings.ini` 的 `site.<id>` / `site.<id>.tree` / `site.<id>.search`（GUI 会自动多出一个勾选框）。
+- 新命令行选项：`src/main.cpp`（控制台）与 `src/gui.cpp::parseCmdLine` + `CliOver` + `applyCliOverrides()`（GUI 预填，命令行优先于 ini）。
+- 新设置项：`Settings` 字段 → `config.cpp::load()` 解析 → `serialize()` 输出 → `gui.cpp` 的 `applySettingsToControls()` / `readControlsToSettings()`。
+- 引擎能力（例如新快照字段）：`Engine::snapshot` + `SnapFile`/`SnapChunk`，控制台 `src/ui.cpp` 与 GUI `syncFiles()/syncChunks()` 各自消费。
+
+## 6. 完成定义（改完代码必须做的事）
+
+1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
+2. `.\test-cli.ps1`、`.\test-gui.ps1` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确）。
+3. 改了行为就更新 `README.md`（用法/选项表）与 `CHANGELOG.md`；改了界面可更新 `docs\gui-screenshot.png`。
+4. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果），不要只说“应该可以”。
+5. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。
+
+## 7. 已知限制（别当成 bug）
+
+- 纯文件名搜索只有 hf/hf-mirror 有搜索 API；ModelScope 无公开搜索。
+- `--list` / `--info` 只在控制台版有，GUI 版没有。
+- 只支持 HTTPS（WinHTTP）；私有/gated 仓库需 `--token`，ModelScope 登录态不支持。
+- GUI 没有 ANSI 刷新界面，进度靠列表 + 日志窗格 + 状态栏。
