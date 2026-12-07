@@ -46,7 +46,7 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
 .\tools\make-icon.ps1           # 重新生成 res\app.ico（改图标时）
 .\test-cli.ps1                  # 控制台版回归（含下载 + sha256 + 断点续传冒烟）
 .\test-gui.ps1                  # GUI 版回归（枚举控件、模拟点击、停止→续传→校验）
-.\test-gui.ps1 -InspectOnly     # 只枚举 GUI 控件（看 ID / 类名 / 文本）
+.\test-gui.ps1 -InspectOnly     # 枚举主窗口 + 设置窗口控件（看 ID / 类名 / 文本）
 ```
 
 CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config Release`。
@@ -94,8 +94,13 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 ### 3.4 GUI 相关
 
-- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（1001~1019、1100、1400/1401、菜单 2001~）。新增控件请**追加到枚举末尾**
-  （例如 `IDC_RECENT = 1100`、`IDC_STOP_FILE = 1400`），不要插队，否则测试脚本的映射全部错位。
+- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+；
+  设置窗 1005~1009、1013/1014、1200~1203、1300+、1450/1451；菜单 2001~）。新增控件请**追加到枚举末尾**，
+  不要插队，否则测试脚本的映射全部错位。
+- 主窗口与设置窗口是两个注册的窗口类：`AmdlGuiWindowClass` / `AmdlSettingsWindowClass`。
+  设置窗平时隐藏，由菜单命令 `IDM_SETTINGS`（2011）显示并禁用主窗；`确定`=提交+自动保存，`取消`=还原快照。
+- 主窗口下半区左侧是文件列表（文件名 + 百分比），右侧 `SysTabControl32` 每个文件一页，页内一个
+  `SysListView32` 显示该文件的分块；`rebuildTabs()` 在文件数变化时重建，`selectFile()` 双向同步左侧行与 Tab。
 - 文件列表标题行右侧的 `停止选中`/`取消选中` 调 `Engine::requestStopFile(idx, discard)`：停止保留 `.part/.state`，
   取消删除断点；只能影响选中的那一个文件，`saveStateAll()` 会跳过已取消删除的文件。
 - 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。
@@ -110,8 +115,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - **退出码**：`0` 全部完成；`1` 存在失败项/无有效输入；`130` 被取消（可续传）。GUI 的退出码 = 引擎结果码。
 - **断点文件**：下载目录下 `<文件名>.part` + `<文件名>.state`（JSON，记录每块状态）。删掉即从零重下。
 - **日志**：下载目录下的 `download.log`，与界面日志同源。
-- **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 会在目录/参数变化、开始下载、关窗时自动写回
-  （`--config` 指定过就写那个文件，否则写 exe 同目录）。列表型键用 `|` 分隔：`recent_dirs`、`last_models`。
+- **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 只在目录/模型变化、开始下载、关窗时自动写回，
+  参数/站点/选项在设置窗口点 `确定` 或 `保存设置` 时写回（`--config` 指定过就写那个文件，否则写 exe 同目录）。
+  列表型键用 `|` 分隔：`recent_dirs`、`last_models`。
 - **测试用的临时目录**：一律放系统临时目录（例如 `%TEMP%\opencode\amdl-*`），**不要把下载物、日志、exe 写进仓库**。
   `.gitignore` 已忽略 `build*/`、`*.exe`、`settings.ini`、`*.log`、`models/`。
 - **许可**：MIT（`LICENSE`，Copyright (c) 2026 Zhang Kun）。`res\app.rc` 里的 `LegalCopyright` 要与之一致；
@@ -138,8 +144,8 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确；
-   停止选中保留断点、取消选中删除断点）。
+2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -MultiTabTest` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确；
+   停止选中保留断点、取消选中删除断点；多文件左侧行数与右侧 Tab 页数一致）。
 3. 改了行为就更新 `README.md`（用法/选项表）与 `CHANGELOG.md`；改了界面可更新 `docs\gui-screenshot.png`。
 4. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果），不要只说“应该可以”。
 5. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。

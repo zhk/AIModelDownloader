@@ -77,6 +77,10 @@ enum {
   IDC_SITE_BASE = 1300,  // + 站点序号
   IDC_STOP_FILE = 1400,  // 文件列表：停止选中文件（保留断点）
   IDC_CANCEL_FILE,       // 文件列表：取消选中文件（删除断点）
+  IDC_TABS,              // 右侧：每个文件一个 Tab 页
+  IDC_CHUNKS_BASE = 1420,  // + 文件序号：每个 Tab 页自己的分块列表
+  IDC_SETTINGS_OK = 1450,
+  IDC_SETTINGS_CANCEL,
 };
 
 enum {
@@ -90,6 +94,7 @@ enum {
   IDM_CLEARLOG,
   IDM_ABOUT,
   IDM_CLEAR_RECENT,     // 清除最近目录记录
+  IDM_SETTINGS,         // 打开独立设置窗口
   IDM_RECENT_BASE = 2100,  // + 最近目录序号
 };
 
@@ -102,7 +107,10 @@ struct App {
   HWND hStart = nullptr, hStop = nullptr, hClear = nullptr, hSave = nullptr, hLoad = nullptr;
   HWND hStopFile = nullptr, hCancelFile = nullptr;
   HWND hBar = nullptr, hStatus = nullptr;
-  HWND hFiles = nullptr, hChunks = nullptr, hLog = nullptr;
+  HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
+  HWND hSettings = nullptr;
+  std::vector<HWND> chunkLists;  // 与 Tab 页一一对应，每个文件一个分块列表
+  std::vector<int> tabFiles;     // Tab 页 -> 文件序号
   HWND hLblModels = nullptr, hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
   HWND hLblMaxTime = nullptr, hLblFilter = nullptr, hLblToken = nullptr;
   HWND hLblSite = nullptr, hLblFiles = nullptr, hLblChunks = nullptr, hLblLog = nullptr;
@@ -118,6 +126,8 @@ struct App {
   std::string fileToken;    // settings.ini 里的 token（自动保存时保持不变，避免把环境变量写进文件）
   bool tokenDirty = false;  // 用户在输入框里改过 token
   bool autoSaveWarned = false;
+  Settings settingsBackup;  // 打开设置窗口时的快照，用于“取消”
+  bool syncingSelection = false;
   std::string revOverride;
   std::vector<std::string> specs;
 
@@ -144,6 +154,9 @@ static std::vector<std::string> specsFromEdit();
 static void rememberDir(const std::string& dir);
 static void autoSaveSettings();
 static void autoSaveUi();
+static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+static void closeSettings(bool commit);
+static void layoutSettings(HWND h, int cw, int ch);
 
 // ---------------------------------------------------------------- 小工具
 
@@ -188,6 +201,12 @@ static std::wstring barText(double frac, int width) {
 static std::wstring pctText(double f) {
   char b[24];
   snprintf(b, sizeof(b), "%5.1f%%", f * 100.0);
+  return W(b);
+}
+
+static std::wstring pctShortText(double f) {
+  char b[24];
+  snprintf(b, sizeof(b), "%.1f%%", f * 100.0);
   return W(b);
 }
 
@@ -276,6 +295,7 @@ static void addCol(HWND list, int i, const wchar_t* name, int w) {
 // ---------------------------------------------------------------- 站点勾选
 
 static void buildSiteChecks() {
+  if (!g.hSettings) return;
   for (HWND h : g.siteChk)
     if (h) DestroyWindow(h);
   g.siteChk.clear();
@@ -287,7 +307,7 @@ static void buildSiteChecks() {
   for (auto& s : r.sites) {
     if (i > 30) break;
     g.siteIds.push_back(s.id);
-    HWND c = mkCheck(g.hMain, IDC_SITE_BASE + i, W(s.label));
+    HWND c = mkCheck(g.hSettings, IDC_SITE_BASE + i, W(s.label));
     SendMessageW(c, BM_SETCHECK, s.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     g.siteChk.push_back(c);
     ++i;
@@ -326,6 +346,11 @@ static void applySettingsToControls() {
   optSet(IDC_OPT_TREE, g.st.treeLayout);
   optSet(IDC_OPT_FORCE, g.st.force);
   buildSiteChecks();
+  if (g.hSettings) {
+    RECT rc{};
+    GetClientRect(g.hSettings, &rc);
+    layoutSettings(g.hSettings, rc.right, rc.bottom);
+  }
 }
 
 static void readControlsToSettings() {
@@ -404,6 +429,119 @@ static void setRow(HWND list, int row, int col, const std::wstring& text) {
   ListView_SetItemText(list, row, col, (LPWSTR)text.c_str());
 }
 
+static std::wstring tabLabel(const std::string& name) {
+  std::wstring s = W(name);
+  size_t slash = s.find_last_of(L"\\/");
+  if (slash != std::wstring::npos && slash + 1 < s.size()) s = s.substr(slash + 1);
+  if (s.size() > 26) s = s.substr(0, 24) + L"…";
+  return s;
+}
+
+static int findTabForFile(int fileIdx) {
+  for (size_t i = 0; i < g.tabFiles.size(); ++i)
+    if (g.tabFiles[i] == fileIdx) return (int)i;
+  return -1;
+}
+
+static void layoutChunkPanes() {
+  if (!g.hTabs || g.chunkLists.empty()) return;
+  RECT rc{};
+  GetClientRect(g.hTabs, &rc);
+  TabCtrl_AdjustRect(g.hTabs, FALSE, &rc);
+  MapWindowPoints(g.hTabs, g.hMain, (POINT*)&rc, 2);
+  int w = rc.right - rc.left, h = rc.bottom - rc.top;
+  for (HWND lv : g.chunkLists) MoveWindow(lv, rc.left, rc.top, w, h, TRUE);
+}
+
+// 文件数变化时重建 Tab：每个文件一个分页和一个分块列表
+static void rebuildTabs() {
+  int n = g.engine ? (int)g.engine->fileCount() : 0;
+  if (n == (int)g.tabFiles.size() && n == TabCtrl_GetItemCount(g.hTabs)) return;
+  for (HWND lv : g.chunkLists) DestroyWindow(lv);
+  g.chunkLists.clear();
+  g.tabFiles.clear();
+  TabCtrl_DeleteAllItems(g.hTabs);
+  TCITEMW ti{};
+  ti.mask = TCIF_TEXT | TCIF_PARAM;
+  for (int i = 0; i < n; ++i) {
+    std::wstring label = tabLabel(g.engine->snapshot((size_t)i, 0).name);
+    ti.pszText = const_cast<LPWSTR>(label.c_str());
+    ti.lParam = (LPARAM)i;
+    TabCtrl_InsertItem(g.hTabs, i, &ti);
+    HWND lv = mkList(g.hMain, IDC_CHUNKS_BASE + i, g.mono);
+    addCol(lv, 0, L"分块", 48);
+    addCol(lv, 1, L"状态", 56);
+    addCol(lv, 2, L"进度", 110);
+    addCol(lv, 3, L"已下载", 70);
+    addCol(lv, 4, L"大小", 70);
+    addCol(lv, 5, L"站点", 90);
+    addCol(lv, 6, L"错误", 160);
+    g.chunkLists.push_back(lv);
+    g.tabFiles.push_back(i);
+  }
+  layoutChunkPanes();
+}
+
+static void syncChunks() {
+  for (HWND lv : g.chunkLists) {
+    ListView_DeleteAllItems(lv);
+    ShowWindow(lv, SW_HIDE);
+  }
+  if (g.hLblChunks) SetWindowTextW(g.hLblChunks, L"未选择文件");
+  if (g.selFile < 0 || !g.engine || (size_t)g.selFile >= g.engine->fileCount()) return;
+  int tab = findTabForFile(g.selFile);
+  if (tab < 0 || tab >= (int)g.chunkLists.size()) return;
+  HWND list = g.chunkLists[(size_t)tab];
+  ShowWindow(list, SW_SHOW);
+  SnapFile sf = g.engine->snapshot((size_t)g.selFile, 100000);
+  int total = 0, done = 0;
+  for (auto& c : sf.chunks) {
+    LVITEMW it{};
+    it.mask = LVIF_TEXT;
+    it.iItem = ListView_GetItemCount(list);
+    wchar_t idx[24];
+    swprintf(idx, 24, L"#%02d", c.index + 1);
+    it.pszText = idx;
+    int row = ListView_InsertItem(list, &it);
+    const wchar_t* stt = c.state == 2 ? L"完成" : (c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待"));
+    double f = c.size > 0 ? (double)c.done / (double)c.size : 0.0;
+    setRow(list, row, 1, stt);
+    setRow(list, row, 2, barText(f, 12) + L" " + pctText(f));
+    setRow(list, row, 3, F(u::fmtBytes((double)c.done)));
+    setRow(list, row, 4, F(u::fmtBytes((double)c.size)));
+    setRow(list, row, 5, F(c.site));
+    setRow(list, row, 6, F(c.err));
+    ++total;
+    if (c.state == 2) ++done;
+  }
+  if (g.hLblChunks) {
+    std::wstring lbl = W(sf.name) + L"  [" + fileStatusText(sf) + L"]  " +
+                       F(u::fmtBytes((double)sf.done)) + L" / " + F(u::fmtBytes((double)sf.size)) + L"  " +
+                       F(u::fmtSpeed(sf.speed)) + L"  分块 " + std::to_wstring(done) + L"/" +
+                       std::to_wstring(total);
+    if (!sf.error.empty() || !sf.skipReason.empty()) lbl += L"  " + F(sf.skipped ? sf.skipReason : sf.error);
+    SetWindowTextW(g.hLblChunks, lbl.c_str());
+  }
+}
+
+// 左侧列表 / 右侧 Tab 双向同步
+static void selectFile(int idx, bool fromList) {
+  if (g.syncingSelection) return;
+  g.syncingSelection = true;
+  g.selFile = idx;
+  if (!fromList && g.hFiles) {
+    ListView_SetItemState(g.hFiles, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    if (idx >= 0) {
+      ListView_SetItemState(g.hFiles, idx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+      ListView_EnsureVisible(g.hFiles, idx, FALSE);
+    }
+  }
+  int tab = findTabForFile(idx);
+  if (tab >= 0 && g.hTabs) TabCtrl_SetCurSel(g.hTabs, tab);
+  syncChunks();
+  g.syncingSelection = false;
+}
+
 static void syncFiles() {
   if (!g.engine || !g.hFiles) return;
   size_t n = g.engine->fileCount();
@@ -417,33 +555,26 @@ static void syncFiles() {
       it.pszText = (LPWSTR)L"";
       ListView_InsertItem(g.hFiles, &it);
     }
-    // 默认选中一个正在下载的文件，让分块列表立刻有内容
-    if (g.selFile < 0) {
+    rebuildTabs();
+    if (g.selFile < 0 || (size_t)g.selFile >= n) {
       size_t pick = 0;
       for (size_t i = 0; i < n; ++i) {
         SnapFile sf = g.engine->snapshot(i, 0);
         if (!sf.complete && !sf.skipped && !sf.failed) { pick = i; break; }
       }
-      g.selFile = (int)pick;
-      ListView_SetItemState(g.hFiles, (int)pick, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+      selectFile((int)pick, false);
+    } else {
+      selectFile(g.selFile, false);
     }
   }
   for (size_t i = 0; i < n; ++i) {
     SnapFile sf = g.engine->snapshot(i, 0);
     double f = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
-    int r = (int)i;
-    setRow(g.hFiles, r, 0, fileStatusText(sf));
-    setRow(g.hFiles, r, 1, F(sf.name));
-    setRow(g.hFiles, r, 2, barText(f, 12) + L" " + pctText(f));
-    setRow(g.hFiles, r, 3, F(u::fmtBytes((double)sf.done)));
-    setRow(g.hFiles, r, 4, F(u::fmtBytes((double)sf.size)));
-    setRow(g.hFiles, r, 5, F(u::fmtSpeed(sf.speed)));
-    setRow(g.hFiles, r, 6, std::to_wstring(sf.completed) + L"/" + std::to_wstring(sf.total));
-    setRow(g.hFiles, r, 7, F(sf.skipped ? sf.skipReason : sf.error));
+    setRow(g.hFiles, (int)i, 0, F(sf.name));
+    setRow(g.hFiles, (int)i, 1, pctShortText(f));  // 左栏只显示百分比
   }
   if (g.hLblFiles) {
-    SetWindowTextW(g.hLblFiles,
-                   (L"文件列表：共 " + std::to_wstring(n) + L" 个文件（双击一行可在资源管理器中定位）").c_str());
+    SetWindowTextW(g.hLblFiles, (L"文件列表：" + std::to_wstring(n) + L" 个（双击定位）").c_str());
   }
   bool canAct = g.running && g.selFile >= 0 && (size_t)g.selFile < n;
   if (canAct) {
@@ -452,37 +583,6 @@ static void syncFiles() {
   }
   EnableWindow(g.hStopFile, canAct ? TRUE : FALSE);
   EnableWindow(g.hCancelFile, canAct ? TRUE : FALSE);
-}
-
-static void syncChunks() {
-  ListView_DeleteAllItems(g.hChunks);
-  if (g.selFile < 0 || !g.engine || (size_t)g.selFile >= g.engine->fileCount()) return;
-  SnapFile sf = g.engine->snapshot((size_t)g.selFile, 100000);
-  int total = 0, done = 0;
-  for (auto& c : sf.chunks) {
-    LVITEMW it{};
-    it.mask = LVIF_TEXT;
-    it.iItem = ListView_GetItemCount(g.hChunks);
-    wchar_t idx[24];
-    swprintf(idx, 24, L"#%02d", c.index + 1);
-    it.pszText = idx;
-    int row = ListView_InsertItem(g.hChunks, &it);
-    const wchar_t* stt = c.state == 2 ? L"完成" : (c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待"));
-    double f = c.size > 0 ? (double)c.done / (double)c.size : 0.0;
-    setRow(g.hChunks, row, 1, stt);
-    setRow(g.hChunks, row, 2, barText(f, 12) + L" " + pctText(f));
-    setRow(g.hChunks, row, 3, F(u::fmtBytes((double)c.done)));
-    setRow(g.hChunks, row, 4, F(u::fmtBytes((double)c.size)));
-    setRow(g.hChunks, row, 5, F(c.site));
-    setRow(g.hChunks, row, 6, F(c.err));
-    ++total;
-    if (c.state == 2) ++done;
-  }
-  if (g.hLblChunks) {
-    std::wstring lbl = L"选中文件的分块：共 " + std::to_wstring(total) + L" 块，已完成 " + std::to_wstring(done) +
-                       L"（每块可能来自不同站点）";
-    SetWindowTextW(g.hLblChunks, lbl.c_str());
-  }
 }
 
 static void refreshProgress() {
@@ -520,11 +620,8 @@ static void refreshProgress() {
 }
 
 static void setRunningUi(bool running) {
-  HWND fixed_[] = {g.hStart, g.hStop, g.hSpecs, g.hOut, g.hBrowse, g.hRecent, g.hLoad, g.hThreads, g.hChunk,
-                   g.hMaxTime, g.hFilter, g.hToken};
+  HWND fixed_[] = {g.hStart, g.hStop, g.hSpecs, g.hOut, g.hBrowse, g.hRecent};
   for (HWND h : fixed_) EnableWindow(h, !running);
-  for (HWND h : g.siteChk) EnableWindow(h, !running);
-  for (HWND h : g.hOpt) EnableWindow(h, !running);
 }
 
 // ---------------------------------------------------------------- 下载线程
@@ -597,7 +694,6 @@ static void workerLoop() {
 
 static void startRun() {
   if (g.running) return;
-  readControlsToSettings();
   g.specs = specsFromEdit();
   if (g.specs.empty()) {
     // 自动化（--autostart / --exit-done）时不弹模态框，否则脚本会一直等
@@ -639,7 +735,8 @@ static void startRun() {
   g.running = true;
   setRunningUi(true);
   ListView_DeleteAllItems(g.hFiles);
-  ListView_DeleteAllItems(g.hChunks);
+  rebuildTabs();
+  syncChunks();
   SendMessageW(g.hBar, PBM_SETPOS, 0, 0);
   lg::info("界面开始: " + std::to_string(g.specs.size()) + " 个输入, 目录 " + g.st.outDir);
   g.worker = std::thread(workerLoop);
@@ -825,11 +922,106 @@ static void saveConfig() {
     g.fileToken = g.st.token;
     g.tokenDirty = false;
     g.savedOutDir = g.st.outDir;
+    g.settingsBackup = g.st;
     lg::info("已保存配置: " + p);
   } else {
     lg::error("保存配置失败: " + p);
     MessageBoxW(g.hMain, L"保存配置失败", L"提示", MB_ICONWARNING);
   }
+}
+
+// ---------------------------------------------------------------- 独立设置窗口
+
+static void openSettings() {
+  if (g.running) {
+    MessageBoxW(g.hMain, L"下载进行中不能修改设置，请先停止。", L"提示", MB_ICONINFORMATION);
+    return;
+  }
+  if (!g.hSettings) return;
+  g.settingsBackup = g.st;
+  applySettingsToControls();
+  ShowWindow(g.hSettings, SW_SHOW);
+  EnableWindow(g.hMain, FALSE);
+  SetForegroundWindow(g.hSettings);
+  SetFocus(g.hThreads);
+}
+
+static void closeSettings(bool commit) {
+  if (!IsWindow(g.hSettings)) return;
+  if (commit) {
+    autoSaveUi();
+    g.settingsBackup = g.st;
+  } else {
+    g.st = g.settingsBackup;
+    applySettingsToControls();
+  }
+  ShowWindow(g.hSettings, SW_HIDE);
+  EnableWindow(g.hMain, TRUE);
+  SetForegroundWindow(g.hMain);
+}
+
+static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      mkStatic(h, &g.hLblThreads, IDC_LBL_THREADS, L"线程数");
+      g.hThreads = mkEdit(h, IDC_THREADS, 0);
+      mkStatic(h, &g.hLblChunk, IDC_LBL_CHUNK, L"分块MB");
+      g.hChunk = mkEdit(h, IDC_CHUNK, 0);
+      mkStatic(h, &g.hLblMaxTime, IDC_LBL_MAXTIME, L"停止秒");
+      g.hMaxTime = mkEdit(h, IDC_MAXTIME, 0);
+      mkStatic(h, &g.hLblFilter, IDC_LBL_FILTER, L"文件过滤");
+      g.hFilter = mkEdit(h, IDC_FILTER, 0);
+      mkStatic(h, &g.hLblToken, IDC_LBL_TOKEN, L"HF token");
+      g.hToken = mkEdit(h, IDC_TOKEN, ES_PASSWORD);
+      mkStatic(h, &g.hLblSite, IDC_LBL_SITE, L"站点:");
+      g.hOpt[0] = mkCheck(h, IDC_OPT_RESUME, L"断点续传");
+      g.hOpt[1] = mkCheck(h, IDC_OPT_VERIFY, L"sha256 校验");
+      g.hOpt[2] = mkCheck(h, IDC_OPT_TREE, L"按仓库建子目录");
+      g.hOpt[3] = mkCheck(h, IDC_OPT_FORCE, L"覆盖已存在文件");
+      g.hSave = mkButton(h, IDC_SAVE, L"保存设置", false);
+      g.hLoad = mkButton(h, IDC_LOAD, L"载入设置", false);
+      mkButton(h, IDC_SETTINGS_OK, L"确定", true);
+      mkButton(h, IDC_SETTINGS_CANCEL, L"取消", false);
+      RECT rc{};
+      GetClientRect(h, &rc);
+      layoutSettings(h, rc.right, rc.bottom);
+      return 0;
+    }
+    case WM_SIZE:
+      layoutSettings(h, LOWORD(lp), HIWORD(lp));
+      return 0;
+    case WM_COMMAND: {
+      int id = LOWORD(wp);
+      UINT code = HIWORD(wp);
+      if (code == EN_CHANGE && id == IDC_TOKEN) g.tokenDirty = true;
+      if (code == BN_CLICKED) {
+        if (id == IDC_SAVE) {
+          saveConfig();
+          return 0;
+        }
+        if (id == IDC_LOAD) {
+          loadConfig(g.configPath.empty() ? Config::defaultPath() : g.configPath);
+          g.settingsBackup = g.st;
+          return 0;
+        }
+        if (id == IDC_SETTINGS_OK) {
+          closeSettings(true);
+          return 0;
+        }
+        if (id == IDC_SETTINGS_CANCEL) {
+          closeSettings(false);
+          return 0;
+        }
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      closeSettings(false);
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(h, msg, wp, lp);
 }
 
 static void clearList() {
@@ -838,7 +1030,8 @@ static void clearList() {
   g.reg.reset();
   g.selFile = -1;
   ListView_DeleteAllItems(g.hFiles);
-  ListView_DeleteAllItems(g.hChunks);
+  rebuildTabs();
+  syncChunks();
   SendMessageW(g.hBar, PBM_SETPOS, 0, 0);
   SetWindowTextW(g.hStatus, L"已清除列表");
 }
@@ -859,7 +1052,7 @@ static void updateDpiScale() {
 static void layout(HWND h, int cw, int ch) {
   (void)h;
   int x = Sc(10), m = Sc(8);
-  int labelH = Sc(16), rowH = Sc(24), editH = Sc(21), btnH = Sc(24), chkH = Sc(20);
+  int labelH = Sc(16), rowH = Sc(24), editH = Sc(21), btnH = Sc(24);
   int bwBrowse = Sc(72), bwOpen = Sc(88), bwRecent = Sc(64);
 
   int y = m;
@@ -869,7 +1062,7 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hSpecs, x, y, cw - 2 * x, specsH, TRUE);
   y += specsH + m;
 
-  // 下载目录
+  // 下载目录：主界面保留这一行，其余选项移到设置窗口
   MoveWindow(g.hLblOut, x, y + Sc(3), Sc(60), labelH, TRUE);
   int outX = x + Sc(64);
   int outW = cw - outX - x - bwBrowse - bwOpen - bwRecent - 3 * m;
@@ -880,67 +1073,10 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hOpenOut, cw - x - bwOpen, y, bwOpen, btnH, TRUE);
   y += rowH + m;
 
-  // 参数
-  int px = x;
-  HWND lbls[] = {g.hLblThreads, g.hLblChunk, g.hLblMaxTime, g.hLblFilter, g.hLblToken};
-  HWND edits[] = {g.hThreads, g.hChunk, g.hMaxTime, g.hFilter, g.hToken};
-  int lws[] = {Sc(48), Sc(54), Sc(60), Sc(60), Sc(56)};
-  int ews[] = {Sc(46), Sc(46), Sc(46), Sc(150), Sc(200)};
-  for (int i = 0; i < 5; ++i) {
-    if (px > cw - x - Sc(60)) break;
-    MoveWindow(lbls[i], px, y + Sc(3), lws[i], labelH, TRUE);
-    px += lws[i] + Sc(4);
-    int w = ews[i];
-    if (px + w > cw - x) w = cw - x - px;
-    if (w < Sc(40)) break;
-    MoveWindow(edits[i], px, y, w, editH, TRUE);
-    px += w + m;
-  }
-  y += rowH + m;
-
-  // 站点勾选（最多两行）
-  MoveWindow(g.hLblSite, x, y + Sc(2), Sc(40), labelH, TRUE);
-  int sx = x + Sc(46), sy = y, rowWrap = Sc(22);
-  for (HWND c : g.siteChk) {
-    int w = textWidth(c, windowText(c)) + Sc(24);
-    if (sx + w > cw - x && sx > x + Sc(46)) {
-      if (sy + rowWrap <= y + rowWrap * 2) {
-        sx = x + Sc(46);
-        sy += rowWrap;
-      } else {
-        w = (cw - x - sx) > 0 ? (cw - x - sx) : w;
-      }
-    }
-    MoveWindow(c, sx, sy, w, chkH, TRUE);
-    sx += w + Sc(8);
-  }
-  y = sy + chkH + m;
-
-  // 选项勾选
-  int ox = x;
-  for (HWND c : g.hOpt) {
-    if (!c) continue;
-    int w = textWidth(c, windowText(c)) + Sc(24);
-    if (ox + w > cw - x) {
-      ox = x;
-      y += chkH;
-    }
-    MoveWindow(c, ox, y, w, chkH, TRUE);
-    ox += w + Sc(10);
-  }
-  y += chkH + m;
-
-  // 按钮
-  int bx = x;
-  MoveWindow(g.hStart, bx, y, Sc(96), btnH, TRUE);
-  bx += Sc(96) + m;
-  MoveWindow(g.hStop, bx, y, Sc(72), btnH, TRUE);
-  bx += Sc(72) + m;
-  MoveWindow(g.hClear, bx, y, Sc(88), btnH, TRUE);
-  bx += Sc(88) + m;
-  MoveWindow(g.hSave, bx, y, Sc(88), btnH, TRUE);
-  bx += Sc(88) + m;
-  MoveWindow(g.hLoad, bx, y, Sc(88), btnH, TRUE);
+  // 主操作按钮
+  MoveWindow(g.hStart, x, y, Sc(96), btnH, TRUE);
+  MoveWindow(g.hStop, x + Sc(96) + m, y, Sc(72), btnH, TRUE);
+  MoveWindow(g.hClear, x + Sc(96) + m + Sc(72) + m, y, Sc(88), btnH, TRUE);
   y += btnH + m;
 
   // 总进度
@@ -949,29 +1085,95 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hStatus, x + barw + m, y, cw - x - barw - m - x, Sc(22), TRUE);
   y += Sc(26) + m;
 
-  // 三个列表
-  int lblH = Sc(17), gap = Sc(6);
-  int fileRowH = btnH > lblH ? btnH : lblH;  // 文件列表标题行放“停止选中/取消选中”
-  int avail = ch - y - Sc(8) - (fileRowH + lblH * 2) - 3 * gap;
-  int fh = (int)(avail * 0.44f), cph = (int)(avail * 0.24f), lh = avail - fh - cph;
-  if (fh < Sc(80)) fh = Sc(80);
-  if (cph < Sc(60)) cph = Sc(60);
-  if (lh < Sc(60)) lh = Sc(60);
-  MoveWindow(g.hLblFiles, x, y, Sc(300), fileRowH, TRUE);
+  // 下半区：左文件列表 / 右文件详情 Tab + 底部日志
+  int gap = Sc(6), lblH = Sc(17), fileRowH = btnH;
+  int rem = ch - y - Sc(8);
+  int splitH = (int)((rem - lblH - 2 * gap) * 0.62f);
+  if (splitH < Sc(160)) splitH = Sc(160);
+  int listH = splitH - fileRowH - gap;
+  if (listH < Sc(60)) {
+    listH = Sc(60);
+    splitH = fileRowH + gap + listH;
+  }
+  int logH = rem - splitH - 2 * gap - lblH;
+  if (logH < Sc(50)) logH = Sc(50);
+
+  int availW = cw - 2 * x - m;
+  int leftW = (int)(availW * 0.38f);
+  if (leftW < Sc(280)) leftW = Sc(280);
+  if (leftW > availW - Sc(300)) leftW = availW - Sc(300);
+  if (leftW < Sc(200)) leftW = Sc(200);
+  int rx = x + leftW + m;
+  int rightW = cw - x - rx;
+
   int fileBtnW = Sc(84);
-  int fx = cw - x - fileBtnW * 2 - m;
+  int fx = x + leftW - fileBtnW * 2 - m;
+  MoveWindow(g.hLblFiles, x, y, fx - x - m, fileRowH, TRUE);
   MoveWindow(g.hStopFile, fx, y, fileBtnW, fileRowH, TRUE);
   MoveWindow(g.hCancelFile, fx + fileBtnW + m, y, fileBtnW, fileRowH, TRUE);
-  y += fileRowH + gap;
-  MoveWindow(g.hFiles, x, y, cw - 2 * x, fh, TRUE);
-  y += fh + gap;
-  MoveWindow(g.hLblChunks, x, y, Sc(420), lblH, TRUE);
-  y += lblH + gap;
-  MoveWindow(g.hChunks, x, y, cw - 2 * x, cph, TRUE);
-  y += cph + gap;
-  MoveWindow(g.hLblLog, x, y, Sc(420), lblH, TRUE);
-  y += lblH + gap;
-  MoveWindow(g.hLog, x, y, cw - 2 * x, lh, TRUE);
+  MoveWindow(g.hFiles, x, y + fileRowH + gap, leftW, listH, TRUE);
+
+  MoveWindow(g.hLblChunks, rx, y, rightW, fileRowH, TRUE);  // 当前文件摘要
+  MoveWindow(g.hTabs, rx, y + fileRowH + gap, rightW, listH, TRUE);
+  layoutChunkPanes();
+
+  int logY = y + splitH + gap;
+  MoveWindow(g.hLblLog, x, logY, Sc(300), lblH, TRUE);
+  MoveWindow(g.hLog, x, logY + lblH + gap, cw - 2 * x, logH, TRUE);
+}
+
+static void layoutSettings(HWND h, int cw, int ch) {
+  (void)h;
+  int x = Sc(12), m = Sc(8);
+  int labelH = Sc(16), rowH = Sc(24), editH = Sc(21), btnH = Sc(24), chkH = Sc(20);
+  int colW = (cw - 2 * x - m) / 2;
+  int y = m;
+
+  HWND lbls[] = {g.hLblThreads, g.hLblChunk, g.hLblMaxTime, g.hLblFilter, g.hLblToken};
+  HWND edits[] = {g.hThreads, g.hChunk, g.hMaxTime, g.hFilter, g.hToken};
+  int lws[] = {Sc(48), Sc(54), Sc(60), Sc(60), Sc(56)};
+  int ews[] = {Sc(60), Sc(60), Sc(60), Sc(150), Sc(200)};
+  for (int i = 0; i < 5; ++i) {
+    int cx = x + (i % 2) * (colW + m);
+    int cy = y + (i / 2) * (rowH + m);
+    MoveWindow(lbls[i], cx, cy + Sc(3), lws[i], labelH, TRUE);
+    int w = ews[i];
+    if (cx + lws[i] + Sc(4) + w > cw - x) w = cw - x - cx - lws[i] - Sc(4);
+    if (w < Sc(40)) w = Sc(40);
+    MoveWindow(edits[i], cx + lws[i] + Sc(4), cy, w, editH, TRUE);
+  }
+  y += 3 * (rowH + m);
+
+  MoveWindow(g.hLblSite, x, y + Sc(2), Sc(40), labelH, TRUE);
+  int sx = x + Sc(46), sy = y;
+  for (HWND c : g.siteChk) {
+    int w = textWidth(c, windowText(c)) + Sc(24);
+    if (sx + w > cw - x && sx > x + Sc(46)) {
+      sx = x + Sc(46);
+      sy += chkH + Sc(2);
+    }
+    MoveWindow(c, sx, sy, w, chkH, TRUE);
+    sx += w + Sc(8);
+  }
+  y = sy + chkH + m;
+
+  int ox = x;
+  for (HWND c : g.hOpt) {
+    if (!c) continue;
+    int w = textWidth(c, windowText(c)) + Sc(24);
+    if (ox + w > cw - x) {
+      ox = x;
+      y += chkH + Sc(2);
+    }
+    MoveWindow(c, ox, y, w, chkH, TRUE);
+    ox += w + Sc(10);
+  }
+
+  int by = ch - btnH - m;
+  MoveWindow(g.hSave, x, by, Sc(90), btnH, TRUE);
+  MoveWindow(g.hLoad, x + Sc(90) + m, by, Sc(90), btnH, TRUE);
+  MoveWindow(GetDlgItem(h, IDC_SETTINGS_OK), cw - x - Sc(148), by, Sc(70), btnH, TRUE);
+  MoveWindow(GetDlgItem(h, IDC_SETTINGS_CANCEL), cw - x - Sc(70), by, Sc(70), btnH, TRUE);
 }
 
 // ---------------------------------------------------------------- 窗口过程
@@ -982,6 +1184,10 @@ static void onCreate(HWND h) {
   g.mono = monoFont();
   updateDpiScale();
 
+  // 独立设置窗口：拥有者为主窗口，平时隐藏，由“文件 → 设置…”打开
+  g.hSettings = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"AmdlSettingsWindowClass", L"设置",
+                                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT,
+                                CW_USEDEFAULT, Sc(620), Sc(290), h, nullptr, GetModuleHandleW(nullptr), nullptr);
   mkStatic(h, &g.hLblModels, IDC_LBL_MODELS, L"大模型名字（一行一个）");
   g.hSpecs = mkEdit(h, IDC_SPECS, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
   SendMessageW(g.hSpecs, EM_SETLIMITTEXT, (WPARAM)200000, 0);  // 默认只有 30000 字
@@ -993,29 +1199,9 @@ static void onCreate(HWND h) {
   g.hOpenOut = mkButton(h, IDC_OPENOUT, L"打开目录", false);
   g.hRecent = mkButton(h, IDC_RECENT, L"最近…", false);
 
-  mkStatic(h, &g.hLblThreads, IDC_LBL_THREADS, L"线程数");
-  g.hThreads = mkEdit(h, IDC_THREADS, 0);
-  mkStatic(h, &g.hLblChunk, IDC_LBL_CHUNK, L"分块MB");
-  g.hChunk = mkEdit(h, IDC_CHUNK, 0);
-  mkStatic(h, &g.hLblMaxTime, IDC_LBL_MAXTIME, L"停止秒");
-  g.hMaxTime = mkEdit(h, IDC_MAXTIME, 0);
-  mkStatic(h, &g.hLblFilter, IDC_LBL_FILTER, L"文件过滤");
-  g.hFilter = mkEdit(h, IDC_FILTER, 0);
-  mkStatic(h, &g.hLblToken, IDC_LBL_TOKEN, L"HF token");
-  g.hToken = mkEdit(h, IDC_TOKEN, ES_PASSWORD);
-
-  mkStatic(h, &g.hLblSite, IDC_LBL_SITE, L"站点:");
-
-  g.hOpt[0] = mkCheck(h, IDC_OPT_RESUME, L"断点续传");
-  g.hOpt[1] = mkCheck(h, IDC_OPT_VERIFY, L"sha256 校验");
-  g.hOpt[2] = mkCheck(h, IDC_OPT_TREE, L"按仓库建子目录");
-  g.hOpt[3] = mkCheck(h, IDC_OPT_FORCE, L"覆盖已存在文件");
-
   g.hStart = mkButton(h, IDC_START, L"开始下载", true);
   g.hStop = mkButton(h, IDC_STOP, L"停止", false);
   g.hClear = mkButton(h, IDC_CLEAR, L"清除列表", false);
-  g.hSave = mkButton(h, IDC_SAVE, L"保存设置", false);
-  g.hLoad = mkButton(h, IDC_LOAD, L"载入设置", false);
 
   g.hBar = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 0, 10, 10, h,
                            (HMENU)(INT_PTR)IDC_BAR, GetModuleHandleW(nullptr), nullptr);
@@ -1024,30 +1210,19 @@ static void onCreate(HWND h) {
                               (HMENU)(INT_PTR)IDC_STATUS, GetModuleHandleW(nullptr), nullptr);
   SendMessageW(g.hStatus, WM_SETFONT, (WPARAM)g.font, TRUE);
 
-  mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"文件列表（双击一行可在资源管理器中定位）");
+  mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"文件列表（双击定位）");
   g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止选中", false);
   g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消选中", false);
   EnableWindow(g.hStopFile, FALSE);
   EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
-  addCol(g.hFiles, 0, L"状态", 84);
-  addCol(g.hFiles, 1, L"文件", 270);
-  addCol(g.hFiles, 2, L"进度", 150);
-  addCol(g.hFiles, 3, L"已下载", 90);
-  addCol(g.hFiles, 4, L"大小", 90);
-  addCol(g.hFiles, 5, L"速度", 90);
-  addCol(g.hFiles, 6, L"分块", 66);
-  addCol(g.hFiles, 7, L"说明", 240);
+  addCol(g.hFiles, 0, L"文件", 260);
+  addCol(g.hFiles, 1, L"进度", 80);
 
-  mkStatic(h, &g.hLblChunks, IDC_LBL_CHUNKS, L"选中文件的分块（每个分块可能来自不同站点）");
-  g.hChunks = mkList(h, IDC_CHUNKS, g.mono);
-  addCol(g.hChunks, 0, L"分块", 60);
-  addCol(g.hChunks, 1, L"状态", 84);
-  addCol(g.hChunks, 2, L"进度", 150);
-  addCol(g.hChunks, 3, L"已下载", 90);
-  addCol(g.hChunks, 4, L"大小", 90);
-  addCol(g.hChunks, 5, L"站点", 130);
-  addCol(g.hChunks, 6, L"错误", 260);
+  mkStatic(h, &g.hLblChunks, IDC_LBL_CHUNKS, L"未选择文件");
+  g.hTabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP, 0, 0,
+                            10, 10, h, (HMENU)(INT_PTR)IDC_TABS, GetModuleHandleW(nullptr), nullptr);
+  SendMessageW(g.hTabs, WM_SETFONT, (WPARAM)g.font, TRUE);
 
   mkStatic(h, &g.hLblLog, IDC_LBL_LOG, L"日志");
   g.hLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -1063,8 +1238,7 @@ static void onCreate(HWND h) {
   AppendMenuW(m1, MF_STRING, (UINT_PTR)IDC_RECENT, L"最近下载目录…");
   AppendMenuW(m1, MF_STRING, IDM_OPEN_OUT, L"打开下载目录");
   AppendMenuW(m1, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m1, MF_STRING, IDM_SAVE, L"保存设置");
-  AppendMenuW(m1, MF_STRING, IDM_LOAD, L"载入设置");
+  AppendMenuW(m1, MF_STRING, IDM_SETTINGS, L"设置…");
   AppendMenuW(m1, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m1, MF_STRING, IDM_EXIT, L"退出");
   AppendMenuW(bar, MF_POPUP, (UINT_PTR)m1, L"文件");
@@ -1133,6 +1307,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                    SWP_NOZORDER | SWP_NOACTIVATE);
       updateDpiScale();
       layout(h, r->right - r->left, r->bottom - r->top);
+      if (IsWindow(g.hSettings)) {
+        RECT sr{};
+        GetClientRect(g.hSettings, &sr);
+        layoutSettings(g.hSettings, sr.right, sr.bottom);
+      }
       return 0;
     }
     case WM_TIMER:
@@ -1150,14 +1329,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
       int id = LOWORD(wp);
       UINT code = HIWORD(wp);
-      // 输入框失去焦点 / 勾选变化 -> 自动写回 settings.ini（记住目录、模型、参数、站点）
-      bool paramEdit = code == EN_KILLFOCUS && (id == IDC_OUT || id == IDC_THREADS || id == IDC_CHUNK ||
-                                                id == IDC_MAXTIME || id == IDC_FILTER || id == IDC_TOKEN ||
-                                                id == IDC_SPECS);
-      bool optClick = code == BN_CLICKED && (id == IDC_OPT_RESUME || id == IDC_OPT_VERIFY || id == IDC_OPT_TREE ||
-                                             id == IDC_OPT_FORCE || (id >= IDC_SITE_BASE && id < IDC_SITE_BASE + 100));
-      if (paramEdit || optClick) {
-        if (id == IDC_TOKEN) g.tokenDirty = u::trim(editText(g.hToken)) != g.fileToken;
+      // 主界面只自动记住下载目录和模型输入；其它参数在设置窗口里确认
+      bool paramEdit = code == EN_KILLFOCUS && (id == IDC_OUT || id == IDC_SPECS);
+      if (paramEdit) {
         autoSaveUi();
         return 0;
       }
@@ -1190,13 +1364,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_RECENT:
           showRecentMenu();
           break;
-        case IDC_SAVE:
-        case IDM_SAVE:
-          saveConfig();
-          break;
-        case IDC_LOAD:
-        case IDM_LOAD:
-          loadConfig(g.configPath.empty() ? Config::defaultPath() : g.configPath);
+        case IDM_SETTINGS:
+          openSettings();
           break;
         case IDM_CLEARLOG:
           SetWindowTextW(g.hLog, L"");
@@ -1218,12 +1387,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_NOTIFY: {
       NMHDR* nm = (NMHDR*)lp;
-      if (nm->idFrom == IDC_FILES && nm->hwndFrom == g.hFiles) {
+      if (nm->hwndFrom == g.hTabs && nm->idFrom == IDC_TABS && nm->code == TCN_SELCHANGE) {
+        int tab = TabCtrl_GetCurSel(g.hTabs);
+        if (tab >= 0 && tab < (int)g.tabFiles.size()) selectFile(g.tabFiles[(size_t)tab], false);
+      } else if (nm->idFrom == IDC_FILES && nm->hwndFrom == g.hFiles) {
         if (nm->code == LVN_ITEMCHANGED) {
           NMLISTVIEW* lv = (NMLISTVIEW*)lp;
           if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) {
-            g.selFile = (int)lv->lParam;
-            syncChunks();
+            selectFile((int)lv->lParam, true);
           }
         } else if (nm->code == NM_DBLCLK) {
           NMLISTVIEW* lv = (NMLISTVIEW*)lp;
@@ -1236,6 +1407,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_CLOSE: {
+      if (IsWindow(g.hSettings) && IsWindowVisible(g.hSettings)) closeSettings(false);  // 丢弃未确认的设置
       autoSaveUi();  // 退出前把当前目录/模型写回 settings.ini
       if (g.running) {
         g.cancel.store(true);
@@ -1379,6 +1551,13 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
   wc.hIconSm = hSmall;
   RegisterClassExW(&wc);
 
+  WNDCLASSEXW sc = wc;
+  sc.lpfnWndProc = SettingsProc;
+  sc.lpszClassName = L"AmdlSettingsWindowClass";
+  sc.hIcon = hSmall;
+  sc.hIconSm = hSmall;
+  RegisterClassExW(&sc);
+
   {
     float s = 1.0f;
     if (FARPROC f2 = GetProcAddress(user, "GetProcessDpi")) {
@@ -1403,6 +1582,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
 
   MSG m{};
   while (GetMessageW(&m, nullptr, 0, 0)) {
+    if (g.hSettings && IsDialogMessageW(g.hSettings, &m)) continue;
     if (IsDialogMessageW(h, &m)) continue;
     TranslateMessage(&m);
     DispatchMessageW(&m);

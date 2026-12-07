@@ -5,9 +5,11 @@ param(
   [string]$Exe = '',
   [string]$Tmp = '',
   [string]$Shot = '',
+  [string]$SettingsShot = '',
   [string]$Spec = 'Xenova/bert-base-uncased/onnx/model.onnx',
   [switch]$InspectOnly,
-  [switch]$PerFileTest
+  [switch]$PerFileTest,
+  [switch]$MultiTabTest
 )
 $ErrorActionPreference = 'Stop'
 if ($Exe -eq '') { $Exe = Join-Path $PSScriptRoot 'build\amdlg.exe' }
@@ -28,6 +30,10 @@ public static class W {
   [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLengthW(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string name);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   public static string Cls(IntPtr h) { var sb = new StringBuilder(256); GetClassNameW(h, sb, 256); return sb.ToString(); }
   public static string Txt(IntPtr h) { var sb = new StringBuilder(4096); GetWindowTextW(h, sb, 4096); return sb.ToString(); }
   public static int Len(IntPtr h) { return GetWindowTextLengthW(h); }
@@ -58,25 +64,46 @@ public static class G {
 }
 '@
 function Save-Shot([IntPtr]$hwnd, [string]$png) {
+  [W]::ShowWindow($hwnd, 9) | Out-Null   # SW_RESTORE
+  [W]::SetForegroundWindow($hwnd) | Out-Null
+  Start-Sleep -Milliseconds 400
   $r = [G]::Rect($hwnd)
   if (-not $r -or $r.Count -lt 4) { Write-Host '  取窗口矩形失败'; return }
   $w = [int]$r[2] - [int]$r[0]; $h = [int]$r[3] - [int]$r[1]
   $bmp = New-Object System.Drawing.Bitmap($w, $h)
   $gr = [System.Drawing.Graphics]::FromImage($bmp)
-  $gr.CopyFromScreen([int]$r[0], [int]$r[1], 0, 0, $bmp.Size)
+  $hdc = $gr.GetHdc()
+  $ok = [W]::PrintWindow($hwnd, $hdc, 2)  # PW_RENDERFULLCONTENT：窗口被遮挡也能抓到
+  $gr.ReleaseHdc($hdc)
+  if (-not $ok) { $gr.CopyFromScreen([int]$r[0], [int]$r[1], 0, 0, $bmp.Size) }
   $bmp.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
   $gr.Dispose(); $bmp.Dispose()
   Write-Host "  已截图: $png  ($w x $h)"
 }
 
 # 控件 ID -> 含义
-$idMap = @{ 1001 = '模型输入框'; 1002 = '下载目录'; 1003 = '浏览'; 1004 = '打开目录'; 1005 = '线程数'; 1006 = '分块MB';
-  1007 = '停止秒'; 1008 = '文件过滤'; 1009 = 'token'; 1010 = '开始下载'; 1011 = '停止'; 1012 = '清除列表';
-  1013 = '保存设置'; 1014 = '载入设置'; 1015 = '总进度条'; 1016 = '状态栏'; 1017 = '文件列表'; 1018 = '分块列表';
-  1019 = '日志窗格'; 1100 = '最近目录'; 1400 = '停止选中'; 1401 = '取消选中' }
+$idMap = @{ 1001 = '模型输入框'; 1002 = '下载目录'; 1003 = '浏览'; 1004 = '打开目录'; 1010 = '开始下载';
+  1011 = '停止'; 1012 = '清除列表'; 1015 = '总进度条'; 1016 = '状态栏'; 1017 = '文件列表'; 1019 = '日志窗格';
+  1100 = '最近目录'; 1200 = '断点续传'; 1201 = 'sha256校验'; 1202 = '按仓库建子目录'; 1203 = '覆盖已存在';
+  1300 = '站点勾选'; 1400 = '停止选中'; 1401 = '取消选中'; 1402 = '文件详情Tab';
+  1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消' }
+# 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
+$idmSettings = 2011
 
 $LVM_GETITEMCOUNT = 0x1004
 $PBM_GETPOS = 0x0400
+
+function Get-SettingsHwnd { return [W]::FindWindowW('AmdlSettingsWindowClass', '设置') }
+function Open-Settings([IntPtr]$main) {
+  [W]::Click($main, $idmSettings)
+  Start-Sleep -Milliseconds 600
+  return Get-SettingsHwnd
+}
+function Close-Settings([IntPtr]$sh, [bool]$commit) {
+  if ($sh -eq [IntPtr]::Zero) { return }
+  [W]::Click($sh, $(if ($commit) { 1450 } else { 1451 }))
+  Start-Sleep -Milliseconds 400
+}
 
 if ($InspectOnly) {
   $p = Start-Process -FilePath $Exe -ArgumentList @('--out', $Tmp) -PassThru
@@ -88,6 +115,16 @@ if ($InspectOnly) {
   foreach ($k in $kids) {
     $name = if ($idMap.ContainsKey($k.Id)) { " $($idMap[$k.Id])" } else { '' }
     "  id=$($k.Id)$name  $($k.Cls)  $($k.Text)"
+  }
+  $sh = Open-Settings $hwnd
+  if ($sh -eq [IntPtr]::Zero) { Write-Host '!! 设置窗口未打开' }
+  else {
+    Write-Host '--- 设置窗口子控件 ---'
+    foreach ($k in (Get-Kids $sh)) {
+      $name = if ($idMap.ContainsKey($k.Id)) { " $($idMap[$k.Id])" } else { '' }
+      "  id=$($k.Id)$name  $($k.Cls)  $($k.Text)"
+    }
+    Close-Settings $sh $false
   }
   [W]::Click($hwnd, 2008) | Out-Null  # 视图->清空日志显示（验证菜单消息处理）
   [W]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
@@ -108,7 +145,7 @@ $kids = Get-Kids $hwnd
 $kids | Group-Object Cls | ForEach-Object { "控件类 $($_.Name) x $($_.Count)" } | Sort-Object
 $byId = @{}
 foreach ($k in $kids) { if ($k.Id -gt 0) { $byId[$k.Id] = $k.H } }
-foreach ($need in @(1001, 1002, 1010, 1011, 1013, 1015, 1016, 1017, 1018, 1019)) {
+foreach ($need in @(1001, 1002, 1010, 1011, 1015, 1016, 1017, 1019, 1400, 1401, 1402)) {
   if (-not $byId.ContainsKey($need)) { Write-Host "缺少控件: $need $($idMap[$need])" }
 }
 # 说明：跨进程读 EDIT 内容会被系统屏蔽（返回空），所以只能确认控件存在
@@ -118,9 +155,21 @@ foreach ($need in @(1001, 1002, 1010, 1011, 1013, 1015, 1016, 1017, 1018, 1019))
 [W]::Send($byId[1015], 0x0401, 555, 0) | Out-Null    # PBM_SETPOS
 "进度条跨进程回读 = $([int][W]::Send($byId[1015], $PBM_GETPOS, 0, 0))  (跨进程读受限，以截图为准)"
 
-Write-Host "=== 2) 点击“保存设置” ==="
-[W]::Click($hwnd, 1013)
-Start-Sleep -Milliseconds 800
+Write-Host "=== 2) 菜单打开设置窗口 → 点击“保存设置” → 确定 ==="
+$sh = Open-Settings $hwnd
+if ($sh -eq [IntPtr]::Zero) { Write-Host '!! 设置窗口未打开' }
+else {
+  $setKids = Get-Kids $sh
+  $setIds = @{}
+  foreach ($k in $setKids) { if ($k.Id -gt 0) { $setIds[$k.Id] = $k.H } }
+  foreach ($need in @(1005, 1006, 1007, 1008, 1009, 1013, 1014, 1450, 1451)) {
+    if (-not $setIds.ContainsKey($need)) { Write-Host "设置窗口缺少控件: $need $($idMap[$need])" }
+  }
+  if ($SettingsShot -ne '') { Save-Shot $sh $SettingsShot }
+  [W]::Click($sh, 1013)
+  Start-Sleep -Milliseconds 800
+  Close-Settings $sh $true
+}
 if (Test-Path $cfg) {
   "已写出: $cfg"
   Get-Content $cfg -Encoding UTF8 | Select-String -Pattern '^(out_dir|threads|chunk_mb|sites|resume|verify_sha256|max_time_sec)\s*=' | ForEach-Object { "  $_" }
@@ -196,6 +245,35 @@ if ($PerFileTest) {
   Wait-LogThenClick $p4 $pf 1401
   "取消选中退出码 = $($p4.ExitCode)  (期望 130)"
   "取消后 part=$((Test-Path "$pf\$fileName.part")) state=$((Test-Path "$pf\$fileName.state"))  (期望 False False)"
+}
+if ($MultiTabTest) {
+  Write-Host '=== 8) 多文件：左侧行数与右侧 Tab 页数一致 ==='
+  $mt = Join-Path $Tmp 'multitab'
+  New-Item -ItemType Directory -Force -Path $mt | Out-Null
+  $mtCfg = Join-Path $mt 'mt.ini'
+  $cliExe2 = Join-Path (Split-Path $Exe) 'amdl.exe'
+  if (Test-Path $cliExe2) { & $cliExe2 --init --config $mtCfg -o $mt -c 4 -t 8 -s hf,hf-mirror,modelscope | Out-Null }
+  $multiSpec = 'Qwen/Qwen2.5-0.5B-Instruct/*.json'
+  $p5 = Start-Process -FilePath $Exe -ArgumentList @($multiSpec, '--config', $mtCfg, '--autostart', '--exit-done') -PassThru
+  $deadline2 = (Get-Date).AddSeconds(90)
+  $tabs = 0
+  $rows = 0
+  while ((Get-Date) -lt $deadline2 -and -not $p5.HasExited) {
+    Start-Sleep -Milliseconds 500
+    $hwnd5 = $p5.MainWindowHandle
+    $ids5 = @{}
+    foreach ($k in (Get-Kids $hwnd5)) { if ($k.Id -gt 0) { $ids5[$k.Id] = $k.H } }
+    if ($ids5.ContainsKey(1402)) {
+      $tabs = [int][W]::Send($ids5[1402], 0x1304, 0, 0)  # TCM_GETITEMCOUNT
+      $rows = [int][W]::Send($ids5[1017], $LVM_GETITEMCOUNT, 0, 0)
+      if ($tabs -ge 2) { break }
+    }
+  }
+  "左侧文件行=$rows  右侧 Tab 页=$tabs  (期望两者相等且 >=2)"
+  if (-not $p5.HasExited) {
+    [W]::Click($p5.MainWindowHandle, 1011)
+    if (-not $p5.WaitForExit(60000)) { Stop-Process -Id $p5.Id -Force }
+  }
 }
 Write-Host '--- GUI 日志文件 ---'
 if (Test-Path "$Tmp\download.log") { Get-Content "$Tmp\download.log" -Encoding UTF8 | Select-Object -Last 14 }
