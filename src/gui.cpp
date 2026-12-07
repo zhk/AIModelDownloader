@@ -453,50 +453,26 @@ static COLORREF fileBarColor(int kind) {
   }
 }
 
-// 自绘左侧“进度”列：上面是百分比文字，下面是一条带颜色的进度条
-static LRESULT onFileListDraw(NMLVCUSTOMDRAW* cd) {
-  switch (cd->nmcd.dwDrawStage) {
-    case CDDS_PREPAINT:
-      return CDRF_NOTIFYITEMDRAW;
-    case CDDS_ITEMPREPAINT:
-      return CDRF_NOTIFYSUBITEMDRAW;
-    case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
-      break;
-    default:
-      return CDRF_DODEFAULT;
-  }
-  if (cd->iSubItem != kColPct) return CDRF_DODEFAULT;
-  int row = (int)cd->nmcd.dwItemSpec;
-  RECT rc{};
-  if (!ListView_GetSubItemRect(g.hFiles, row, kColPct, LVIR_BOUNDS, &rc)) return CDRF_DODEFAULT;
-  HDC dc = cd->nmcd.hdc;
+// 画“进度”列那一格：一条基本铺满单元格的彩色条（不写百分比数字）
+static void drawFileBarCell(HDC dc, int row, const RECT& rc) {
   bool sel = (ListView_GetItemState(g.hFiles, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
-
   float frac = row < (int)g.fileFrac.size() ? g.fileFrac[(size_t)row] : 0.f;
   int kind = row < (int)g.fileKind.size() ? g.fileKind[(size_t)row] : 0;
   if (kind == 2 || kind == 3) frac = 1.f;  // 完成/跳过：条画满，别停在 99.9%
   if (!(frac >= 0.f)) frac = 0.f;
   if (frac > 1.f) frac = 1.f;
 
-  HBRUSH bg = CreateSolidBrush(GetSysColor(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+  // 选中行用淡蓝底（不用 COLOR_HIGHLIGHT，否则高亮色会在进度条四周形成一圈怪边框）
+  HBRUSH bg = CreateSolidBrush(sel ? RGB(0xD8, 0xEC, 0xFA) : GetSysColor(COLOR_WINDOW));
   FillRect(dc, &rc, bg);
   DeleteObject(bg);
 
-  wchar_t txt[16];
-  swprintf(txt, 16, L"%.1f%%", frac * 100.0f);
-  SetBkMode(dc, TRANSPARENT);
-  COLORREF oldTxt = SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
-  HFONT oldFont = (HFONT)SelectObject(dc, g.mono);
-  RECT rt = rc;
-  rt.bottom = rc.top + Sc(15);
-  DrawTextW(dc, txt, -1, &rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
   RECT rb = rc;
-  rb.left += Sc(6);
-  rb.right -= Sc(6);
-  rb.top = rc.bottom - Sc(11);
+  rb.left += Sc(3);
+  rb.right -= Sc(3);
+  rb.top += Sc(3);
   rb.bottom -= Sc(3);
-  HBRUSH track = CreateSolidBrush(sel ? RGB(0xF2, 0xF2, 0xF2) : RGB(0xE6, 0xE6, 0xE6));
+  HBRUSH track = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
   FillRect(dc, &rb, track);
   DeleteObject(track);
   int w = rb.right - rb.left;
@@ -509,16 +485,40 @@ static LRESULT onFileListDraw(NMLVCUSTOMDRAW* cd) {
     FillRect(dc, &rf, bar);
     DeleteObject(bar);
   }
-  HPEN pen = CreatePen(PS_SOLID, 1, sel ? RGB(0xF2, 0xF2, 0xF2) : RGB(0xC4, 0xC4, 0xC4));
+  HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xC4, 0xC4, 0xC4));
   HPEN oldPen = (HPEN)SelectObject(dc, pen);
   HBRUSH oldBr = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
   Rectangle(dc, rb.left, rb.top, rb.right + 1, rb.bottom + 1);
   SelectObject(dc, oldPen);
   SelectObject(dc, oldBr);
   DeleteObject(pen);
+}
 
-  SelectObject(dc, oldFont);
-  SetTextColor(dc, oldTxt);
+// 自绘左侧“进度”列；postpaint 再补画一次，盖掉控件自己画的焦点框
+static LRESULT onFileListDraw(NMLVCUSTOMDRAW* cd) {
+  switch (cd->nmcd.dwDrawStage) {
+    case CDDS_PREPAINT:
+      return CDRF_NOTIFYITEMDRAW;
+    case CDDS_ITEMPREPAINT:
+      return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+    case CDDS_ITEMPOSTPAINT: {
+      // 自己补画这一格并跳过控件的 postpaint（否则控件会在上面画一个焦点框）
+      int row = (int)cd->nmcd.dwItemSpec;
+      RECT rc{};
+      if (ListView_GetSubItemRect(g.hFiles, row, kColPct, LVIR_BOUNDS, &rc))
+        drawFileBarCell(cd->nmcd.hdc, row, rc);
+      return CDRF_SKIPDEFAULT;
+    }
+    case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
+      break;
+    default:
+      return CDRF_DODEFAULT;
+  }
+  if (cd->iSubItem != kColPct) return CDRF_DODEFAULT;
+  int row = (int)cd->nmcd.dwItemSpec;
+  RECT rc{};
+  if (!ListView_GetSubItemRect(g.hFiles, row, kColPct, LVIR_BOUNDS, &rc)) return CDRF_DODEFAULT;
+  drawFileBarCell(cd->nmcd.hdc, row, rc);
   return CDRF_SKIPDEFAULT;
 }
 
@@ -647,7 +647,8 @@ static void selectFile(int idx, bool fromList) {
   if (!fromList && g.hFiles) {
     ListView_SetItemState(g.hFiles, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
     if (idx >= 0) {
-      ListView_SetItemState(g.hFiles, idx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+      // 只设选中、清掉 LVIS_FOCUSED：否则 ListView 会在聚焦行画一个焦点框，进度条外面套一圈很难看
+      ListView_SetItemState(g.hFiles, idx, LVIS_SELECTED, LVIS_SELECTED | LVIS_FOCUSED);
       ListView_EnsureVisible(g.hFiles, idx, FALSE);
     }
   }

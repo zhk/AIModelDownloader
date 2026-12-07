@@ -101,9 +101,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   行数不变时用 `setCell()` 只写文本变了的单元格；列表显示/隐藏只在切换文件时做一次（`g.shownChunk`）。
   左列表同理用 `g.fileCache`。
 - **进度显示**：总进度用 `msctls_progress32`（`IDC_BAR`）；每个文件的进度画在左侧列表的“进度”列里
-  （`onFileListDraw()` 处理 `NM_CUSTOMDRAW`：上百分比 + 下彩色条，比例与颜色取自 `g.fileFrac` / `g.fileKind`，
-  只在数值变化时 `InvalidateRect` 那一格）。不要再为每个文件建进度条控件，也不要在状态栏/列表里用 `█░`
-  拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
+  （`onFileListDraw()` 处理 `NM_CUSTOMDRAW`：只画一条铺满单元格的彩色条、不写百分比数字，比例与颜色取自
+  `g.fileFrac` / `g.fileKind`，只在数值变化时 `InvalidateRect` 那一格）。不要再为每个文件建进度条控件，
+  也不要在状态栏/列表里用 `█░` 拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
 - `setRunningUi()`：下载中 `IDC_STOP` 必须 `EnableWindow(TRUE)`（曾被连带禁用导致停不下来）；
   下载中禁用的是 `IDC_START` / 输入框 / 目录框 / `浏览…` / `最近…` / `清除列表`。
 - 设置窗口不能用 `CW_USEDEFAULT` 定位（会跑到显示器左上角），打开前调 `placeSettingsWindow()` 居中到主窗口。
