@@ -82,7 +82,7 @@ enum {
   IDC_CHUNKS_BASE = 1420,  // + 文件序号：每个 Tab 页自己的分块列表
   IDC_SETTINGS_OK = 1450,
   IDC_SETTINGS_CANCEL,
-  IDC_BAR_FILE = 1470,  // 右侧详情区：当前文件的进度条（追加在末尾，不改已有 ID）
+  IDC_BAR_FILE = 1470,  // 已停用（进度改在左侧列表单元格里自绘），保留编号避免已有控件 ID 变动
 };
 
 enum {
@@ -111,14 +111,15 @@ struct App {
   HWND hBar = nullptr, hStatus = nullptr;
   HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
   HWND hSettings = nullptr;
-  HWND hBarFile = nullptr;  // 当前文件的进度条（右侧详情区顶部）
   std::vector<HWND> chunkLists;  // 与 Tab 页一一对应，每个文件一个分块列表
   std::vector<int> tabFiles;     // Tab 页 -> 文件序号
   // 刷新时只改变化的单元格，避免每次清空重建（否则 Tab 页会闪烁）
   std::vector<std::vector<std::wstring>> chunkCache;  // [Tab 页][行*列+列] 上次写入的文本
   std::vector<std::wstring> fileCache;                // 左侧文件列表，扁平 [行*列+列]
+  // 左侧“进度”列自绘用：每行的完成比例与颜色类别（NM_CUSTOMDRAW 读它）
+  std::vector<float> fileFrac;
+  std::vector<int> fileKind;  // 0 等待 1 下载中 2 完成 3 跳过 4 失败 5 停止/取消
   int shownChunk = -1;  // 当前显示的分块列表下标，-1 = 全部隐藏
-  bool barFileShown = false;  // 文件进度条当前是否可见（避免每帧 ShowWindow）
   HWND hLblModels = nullptr, hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
   HWND hLblMaxTime = nullptr, hLblFilter = nullptr, hLblToken = nullptr;
   HWND hLblSite = nullptr, hLblFiles = nullptr, hLblChunks = nullptr, hLblLog = nullptr;
@@ -438,6 +439,89 @@ static void setCell(HWND list, int row, int col, const std::wstring& text, std::
   ListView_SetItemText(list, row, col, (LPWSTR)text.c_str());
 }
 
+// 左侧文件列表的列号（列宽在 onCreate 里设置）
+enum FileCol { kColName = 0, kColStatus = 1, kColPct = 2, kColSpeed = 3, kColChunks = 4 };
+
+static COLORREF fileBarColor(int kind) {
+  switch (kind) {
+    case 1: return RGB(0x2F, 0x7F, 0xD8);  // 下载中：蓝
+    case 2: return RGB(0x2E, 0xA0, 0x4F);  // 完成：绿
+    case 3: return RGB(0x9A, 0x9A, 0x9A);  // 跳过：灰
+    case 4: return RGB(0xC0, 0x39, 0x2B);  // 失败：红
+    case 5: return RGB(0xC8, 0x86, 0x2B);  // 停止/取消：橙
+    default: return RGB(0x2E, 0xA0, 0x4F);
+  }
+}
+
+// 自绘左侧“进度”列：上面是百分比文字，下面是一条带颜色的进度条
+static LRESULT onFileListDraw(NMLVCUSTOMDRAW* cd) {
+  switch (cd->nmcd.dwDrawStage) {
+    case CDDS_PREPAINT:
+      return CDRF_NOTIFYITEMDRAW;
+    case CDDS_ITEMPREPAINT:
+      return CDRF_NOTIFYSUBITEMDRAW;
+    case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
+      break;
+    default:
+      return CDRF_DODEFAULT;
+  }
+  if (cd->iSubItem != kColPct) return CDRF_DODEFAULT;
+  int row = (int)cd->nmcd.dwItemSpec;
+  RECT rc{};
+  if (!ListView_GetSubItemRect(g.hFiles, row, kColPct, LVIR_BOUNDS, &rc)) return CDRF_DODEFAULT;
+  HDC dc = cd->nmcd.hdc;
+  bool sel = (ListView_GetItemState(g.hFiles, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+
+  float frac = row < (int)g.fileFrac.size() ? g.fileFrac[(size_t)row] : 0.f;
+  int kind = row < (int)g.fileKind.size() ? g.fileKind[(size_t)row] : 0;
+  if (kind == 2 || kind == 3) frac = 1.f;  // 完成/跳过：条画满，别停在 99.9%
+  if (!(frac >= 0.f)) frac = 0.f;
+  if (frac > 1.f) frac = 1.f;
+
+  HBRUSH bg = CreateSolidBrush(GetSysColor(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+  FillRect(dc, &rc, bg);
+  DeleteObject(bg);
+
+  wchar_t txt[16];
+  swprintf(txt, 16, L"%.1f%%", frac * 100.0f);
+  SetBkMode(dc, TRANSPARENT);
+  COLORREF oldTxt = SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+  HFONT oldFont = (HFONT)SelectObject(dc, g.mono);
+  RECT rt = rc;
+  rt.bottom = rc.top + Sc(15);
+  DrawTextW(dc, txt, -1, &rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+  RECT rb = rc;
+  rb.left += Sc(6);
+  rb.right -= Sc(6);
+  rb.top = rc.bottom - Sc(11);
+  rb.bottom -= Sc(3);
+  HBRUSH track = CreateSolidBrush(sel ? RGB(0xF2, 0xF2, 0xF2) : RGB(0xE6, 0xE6, 0xE6));
+  FillRect(dc, &rb, track);
+  DeleteObject(track);
+  int w = rb.right - rb.left;
+  int fw = (int)(w * frac + 0.5f);
+  if (fw > w) fw = w;
+  if (fw > 0) {
+    RECT rf = rb;
+    rf.right = rb.left + fw;
+    HBRUSH bar = CreateSolidBrush(fileBarColor(kind));
+    FillRect(dc, &rf, bar);
+    DeleteObject(bar);
+  }
+  HPEN pen = CreatePen(PS_SOLID, 1, sel ? RGB(0xF2, 0xF2, 0xF2) : RGB(0xC4, 0xC4, 0xC4));
+  HPEN oldPen = (HPEN)SelectObject(dc, pen);
+  HBRUSH oldBr = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+  Rectangle(dc, rb.left, rb.top, rb.right + 1, rb.bottom + 1);
+  SelectObject(dc, oldPen);
+  SelectObject(dc, oldBr);
+  DeleteObject(pen);
+
+  SelectObject(dc, oldFont);
+  SetTextColor(dc, oldTxt);
+  return CDRF_SKIPDEFAULT;
+}
+
 static std::wstring tabLabel(const std::string& name) {
   std::wstring s = W(name);
   size_t slash = s.find_last_of(L"\\/");
@@ -506,16 +590,8 @@ static void syncChunks() {
     if (want >= 0) ShowWindow(g.chunkLists[(size_t)want], SW_SHOW);
     g.shownChunk = want;
   }
-  if (g.hBarFile) {
-    bool show = want >= 0;
-    if (show != g.barFileShown) {  // 同样避免每帧 ShowWindow 造成闪烁
-      ShowWindow(g.hBarFile, show ? SW_SHOW : SW_HIDE);
-      g.barFileShown = show;
-    }
-    if (!show) SendMessageW(g.hBarFile, PBM_SETPOS, 0, 0);
-  }
   if (want < 0) {
-    if (g.hLblChunks) SetWindowTextW(g.hLblChunks, L"未选择文件");
+    if (g.hLblChunks) SetWindowTextW(g.hLblChunks, L"");
     return;
   }
   HWND list = g.chunkLists[(size_t)want];
@@ -555,12 +631,10 @@ static void syncChunks() {
     setCell(list, r, 5, F(c.site), cache);
     setCell(list, r, 6, F(c.err), cache);
   }
-  double frac = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
-  if (g.hBarFile) SendMessageW(g.hBarFile, PBM_SETPOS, (LPARAM)(int)(frac * 1000.0), 0);
   if (g.hLblChunks) {
-    // 状态/大小/速度/分块已经在左侧文件列表里显示，这里只留文件名（Tab 标签会截断）和错误原因
-    std::wstring lbl = W(sf.name);
-    if (!sf.error.empty() || !sf.skipReason.empty()) lbl += L"   " + F(sf.skipped ? sf.skipReason : sf.error);
+    // 名字/进度都归左侧列表，这一行只在失败或跳过时给出原因
+    std::wstring lbl;
+    if (!sf.error.empty() || !sf.skipReason.empty()) lbl = F(sf.skipped ? sf.skipReason : sf.error);
     SetWindowTextW(g.hLblChunks, lbl.c_str());
   }
 }
@@ -610,6 +684,9 @@ static void syncFiles() {
     }
   }
   g.fileCache.resize(n * (size_t)kFileCols);
+  g.fileFrac.resize(n);
+  g.fileKind.resize(n);
+  std::vector<int> redraw;
   for (size_t i = 0; i < n; ++i) {
     SnapFile sf = g.engine->snapshot(i, 0);  // total / completed 是引擎里的分块计数，不取分块明细
     double f = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
@@ -626,6 +703,19 @@ static void syncFiles() {
       g.fileCache[k + (size_t)col] = cells[col];
       setRow(g.hFiles, (int)i, col, cells[col]);
     }
+    // “进度”列是自绘的：比例或状态变了才重画那一格（列表已开 DOUBLEBUFFER，不会闪）
+    int kind = sf.failed ? 4 : (sf.skipped ? 3 : (sf.canceled ? 5 : (sf.complete ? 2 : ((sf.done > 0 || sf.hashing) ? 1 : 0))));
+    float frac = (float)f;
+    if (g.fileFrac[i] != frac || g.fileKind[i] != kind) {
+      g.fileFrac[i] = frac;
+      g.fileKind[i] = kind;
+      redraw.push_back((int)i);
+    }
+  }
+  for (int row : redraw) {
+    RECT rc{};
+    if (ListView_GetSubItemRect(g.hFiles, row, kColPct, LVIR_BOUNDS, &rc))
+      InvalidateRect(g.hFiles, &rc, TRUE);
   }
   if (g.hLblFiles) {
     SetWindowTextW(g.hLblFiles, (L"文件列表：" + std::to_wstring(n) + L" 个（双击定位）").c_str());
@@ -1192,12 +1282,8 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hCancelFile, fx + fileBtnW + m, y, fileBtnW, fileRowH, TRUE);
   MoveWindow(g.hFiles, x, y + fileRowH + gap, leftW, listH, TRUE);
 
-  // 当前文件摘要 + 该文件的进度条（普通进度条控件，不用字符拼）
-  int fbarW = Sc(200);
-  if (fbarW > rightW / 2) fbarW = rightW / 2;
-  if (fbarW < Sc(60)) fbarW = Sc(60);
-  MoveWindow(g.hLblChunks, rx, y, rightW - fbarW - m, fileRowH, TRUE);
-  MoveWindow(g.hBarFile, rx + rightW - fbarW, y + Sc(4), fbarW, Sc(16), TRUE);
+  // 这一行只在失败/跳过时显示原因（名字与进度都归左侧列表）
+  MoveWindow(g.hLblChunks, rx, y, rightW, fileRowH, TRUE);
   MoveWindow(g.hTabs, rx, y + fileRowH + gap, rightW, listH, TRUE);
   layoutChunkPanes();
 
@@ -1294,24 +1380,19 @@ static void onCreate(HWND h) {
                               (HMENU)(INT_PTR)IDC_STATUS, GetModuleHandleW(nullptr), nullptr);
   SendMessageW(g.hStatus, WM_SETFONT, (WPARAM)g.font, TRUE);
 
-  // 当前文件的进度条（放在右侧详情区标题行，分块列表里只显示百分比）
-  g.hBarFile = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 10, 10, h,
-                               (HMENU)(INT_PTR)IDC_BAR_FILE, GetModuleHandleW(nullptr), nullptr);
-  SendMessageW(g.hBarFile, PBM_SETRANGE32, 0, 1000);
-
   mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"文件列表（双击定位）");
   g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止选中", false);
   g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消选中", false);
   EnableWindow(g.hStopFile, FALSE);
   EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
-  addCol(g.hFiles, 0, L"文件", 150);
-  addCol(g.hFiles, 1, L"状态", 58);
-  addCol(g.hFiles, 2, L"进度", 56);
-  addCol(g.hFiles, 3, L"速度", 78);
-  addCol(g.hFiles, 4, L"分块", 60);
+  addCol(g.hFiles, kColName, L"文件", 146);
+  addCol(g.hFiles, kColStatus, L"状态", 58);
+  addCol(g.hFiles, kColPct, L"进度", 88);  // 自绘：上百分比 + 下彩色进度条
+  addCol(g.hFiles, kColSpeed, L"速度", 78);
+  addCol(g.hFiles, kColChunks, L"分块", 60);
 
-  mkStatic(h, &g.hLblChunks, IDC_LBL_CHUNKS, L"未选择文件");
+  mkStatic(h, &g.hLblChunks, IDC_LBL_CHUNKS, L"");
   g.hTabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP, 0, 0,
                             10, 10, h, (HMENU)(INT_PTR)IDC_TABS, GetModuleHandleW(nullptr), nullptr);
   SendMessageW(g.hTabs, WM_SETFONT, (WPARAM)g.font, TRUE);
@@ -1484,7 +1565,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int tab = TabCtrl_GetCurSel(g.hTabs);
         if (tab >= 0 && tab < (int)g.tabFiles.size()) selectFile(g.tabFiles[(size_t)tab], false);
       } else if (nm->idFrom == IDC_FILES && nm->hwndFrom == g.hFiles) {
-        if (nm->code == LVN_ITEMCHANGED) {
+        if (nm->code == NM_CUSTOMDRAW) {
+          return onFileListDraw((NMLVCUSTOMDRAW*)lp);
+        } else if (nm->code == LVN_ITEMCHANGED) {
           NMLISTVIEW* lv = (NMLISTVIEW*)lp;
           if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) {
             selectFile((int)lv->lParam, true);

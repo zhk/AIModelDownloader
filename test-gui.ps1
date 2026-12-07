@@ -1,11 +1,14 @@
 ﻿# test-gui.ps1 - 图形界面自检：控件枚举 / 按钮消息 / 日志窗格 / 保存设置 / 停止+断点续传
 # 用法: .\test-gui.ps1                 完整流程（下载->停止->续传->校验）
 #       .\test-gui.ps1 -InspectOnly    只枚举控件并打印全部子控件
+#       -Shot <png> -SettingsShot <png> -MultiShot <png>  主窗口 / 设置窗口 / 多文件列表截图
+#       -PerFileTest  按文件停止与取消   -MultiTabTest  多文件时左侧行数 = 右侧 Tab 页数
 param(
   [string]$Exe = '',
   [string]$Tmp = '',
   [string]$Shot = '',
   [string]$SettingsShot = '',
+  [string]$MultiShot = '',
   [string]$Spec = 'Xenova/bert-base-uncased/onnx/model.onnx',
   [switch]$InspectOnly,
   [switch]$PerFileTest,
@@ -91,7 +94,8 @@ $idMap = @{ 1001 = '模型输入框'; 1002 = '下载目录'; 1003 = '浏览'; 10
   1011 = '停止'; 1012 = '清除列表'; 1015 = '总进度条'; 1016 = '状态栏'; 1017 = '文件列表'; 1019 = '日志窗格';
   1100 = '最近目录'; 1200 = '断点续传'; 1201 = 'sha256校验'; 1202 = '按仓库建子目录'; 1203 = '覆盖已存在';
   1300 = '站点勾选'; 1400 = '停止选中'; 1401 = '取消选中'; 1402 = '文件详情Tab';
-  1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消'; 1470 = '文件进度条' }
+  1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消' }
+# 1470 已停用（左侧列表“进度”列改成自绘：上百分比 + 下彩色条，没有控件可枚举）
 # 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
 $idmSettings = 2011
 
@@ -150,7 +154,7 @@ $kids = Get-Kids $hwnd
 $kids | Group-Object Cls | ForEach-Object { "控件类 $($_.Name) x $($_.Count)" } | Sort-Object
 $byId = @{}
 foreach ($k in $kids) { if ($k.Id -gt 0) { $byId[$k.Id] = $k.H } }
-foreach ($need in @(1001, 1002, 1010, 1011, 1015, 1016, 1017, 1019, 1400, 1401, 1402, 1470)) {
+foreach ($need in @(1001, 1002, 1010, 1011, 1015, 1016, 1017, 1019, 1400, 1401, 1402)) {
   if (-not $byId.ContainsKey($need)) { Write-Host "缺少控件: $need $($idMap[$need])" }
 }
 # 说明：跨进程读 EDIT 内容会被系统屏蔽（返回空），所以只能确认控件存在
@@ -292,6 +296,7 @@ if ($MultiTabTest) {
     }
   }
   "左侧文件行=$rows  右侧 Tab 页=$tabs  (期望两者相等且 >=2)"
+  if ($MultiShot -ne '' -and $rows -ge 2) { Save-Shot $p5.MainWindowHandle $MultiShot }
   if (-not $p5.HasExited) {
     [W]::Click($p5.MainWindowHandle, 1011)
     if (-not $p5.WaitForExit(60000)) { Stop-Process -Id $p5.Id -Force }
