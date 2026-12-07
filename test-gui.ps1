@@ -33,6 +33,9 @@ public static class W {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string name);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool InvalidateRect(IntPtr h, IntPtr r, bool erase);
+  [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   public static string Cls(IntPtr h) { var sb = new StringBuilder(256); GetClassNameW(h, sb, 256); return sb.ToString(); }
   public static string Txt(IntPtr h) { var sb = new StringBuilder(4096); GetWindowTextW(h, sb, 4096); return sb.ToString(); }
@@ -70,6 +73,8 @@ function Save-Shot([IntPtr]$hwnd, [string]$png) {
   $r = [G]::Rect($hwnd)
   if (-not $r -or $r.Count -lt 4) { Write-Host '  取窗口矩形失败'; return }
   $w = [int]$r[2] - [int]$r[0]; $h = [int]$r[3] - [int]$r[1]
+  [W]::InvalidateRect($hwnd, [IntPtr]::Zero, $true); [W]::UpdateWindow($hwnd) | Out-Null
+  Start-Sleep -Milliseconds 250
   $bmp = New-Object System.Drawing.Bitmap($w, $h)
   $gr = [System.Drawing.Graphics]::FromImage($bmp)
   $hdc = $gr.GetHdc()
@@ -86,7 +91,7 @@ $idMap = @{ 1001 = '模型输入框'; 1002 = '下载目录'; 1003 = '浏览'; 10
   1011 = '停止'; 1012 = '清除列表'; 1015 = '总进度条'; 1016 = '状态栏'; 1017 = '文件列表'; 1019 = '日志窗格';
   1100 = '最近目录'; 1200 = '断点续传'; 1201 = 'sha256校验'; 1202 = '按仓库建子目录'; 1203 = '覆盖已存在';
   1300 = '站点勾选'; 1400 = '停止选中'; 1401 = '取消选中'; 1402 = '文件详情Tab';
-  1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消' }
+  1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消'; 1470 = '文件进度条' }
 # 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
 $idmSettings = 2011
 
@@ -145,11 +150,12 @@ $kids = Get-Kids $hwnd
 $kids | Group-Object Cls | ForEach-Object { "控件类 $($_.Name) x $($_.Count)" } | Sort-Object
 $byId = @{}
 foreach ($k in $kids) { if ($k.Id -gt 0) { $byId[$k.Id] = $k.H } }
-foreach ($need in @(1001, 1002, 1010, 1011, 1015, 1016, 1017, 1019, 1400, 1401, 1402)) {
+foreach ($need in @(1001, 1002, 1010, 1011, 1015, 1016, 1017, 1019, 1400, 1401, 1402, 1470)) {
   if (-not $byId.ContainsKey($need)) { Write-Host "缺少控件: $need $($idMap[$need])" }
 }
 # 说明：跨进程读 EDIT 内容会被系统屏蔽（返回空），所以只能确认控件存在
 "状态栏初始文本 : " + [W]::Txt($byId[1016])
+"未开始下载时: 停止可用=$([W]::IsWindowEnabled($byId[1011])) (期望 False)  开始下载可用=$([W]::IsWindowEnabled($byId[1010])) (期望 True)"
 # 验证进度条消息通路（跨进程 PBM_GETPOS 会被系统过滤，通常读回 0，仅作记录）
 [W]::Send($byId[1015], 0x0406, 0, 1000) | Out-Null   # PBM_SETRANGE32
 [W]::Send($byId[1015], 0x0401, 555, 0) | Out-Null    # PBM_SETPOS
@@ -165,6 +171,13 @@ else {
   foreach ($need in @(1005, 1006, 1007, 1008, 1009, 1013, 1014, 1450, 1451)) {
     if (-not $setIds.ContainsKey($need)) { Write-Host "设置窗口缺少控件: $need $($idMap[$need])" }
   }
+  # 设置窗口应居中在主窗口附近，而不是跑到显示器左上角
+  $mr = [G]::Rect($hwnd); $sr = [G]::Rect($sh)
+  if ($mr.Count -ge 4 -and $sr.Count -ge 4) {
+    $mcx = [int](($mr[0] + $mr[2]) / 2); $mcy = [int](($mr[1] + $mr[3]) / 2)
+    $scx = [int](($sr[0] + $sr[2]) / 2); $scy = [int](($sr[1] + $sr[3]) / 2)
+    "  设置窗位置 ($($sr[0]),$($sr[1])) $($sr[2]-$sr[0])x$($sr[3]-$sr[1])，主窗中心($mcx,$mcy)，中心偏差 $($scx-$mcx), $($scy-$mcy) px  (期望接近 0)"
+  } else { Write-Host '!! 取窗口矩形失败' }
   if ($SettingsShot -ne '') { Save-Shot $sh $SettingsShot }
   [W]::Click($sh, 1013)
   Start-Sleep -Milliseconds 800
@@ -178,14 +191,23 @@ if (Test-Path $cfg) {
 Write-Host "=== 3) 点击“开始下载”，轮询界面状态 ==="
 [W]::Click($hwnd, 1010)
 $shotDone = $false
-for ($i = 0; $i -lt 4; $i++) {  # 8 秒就够，避免网速快时下载已完成再点停止
+for ($i = 0; $i -lt 6; $i++) {  # 12 秒：足够解析+下载中截图，又不至于下载完再点停止
   Start-Sleep -Seconds 2
   $rows = [int][W]::Send($byId[1017], $LVM_GETITEMCOUNT, 0, 0)
   $pos = [int][W]::Send($byId[1015], $PBM_GETPOS, 0, 0)
   $st = [W]::Txt($byId[1016])
   "  t=$($i*2+2)s 文件行=$rows 进度条=$pos/1000"
   "    状态栏: $st"
-  if ($Shot -ne '' -and -not $shotDone -and $rows -ge 1 -and $i -ge 3) { Save-Shot $hwnd $Shot; $shotDone = $true }
+  # 分块列表是下载时才创建的，$byId 是启动时的快照，必须重新枚举
+  $chunkRows = 0
+  foreach ($k in (Get-Kids $hwnd)) {
+    if ($k.Id -ge 1420 -and $k.Id -lt 1450) {
+      $c = [int][W]::Send($k.H, $LVM_GETITEMCOUNT, 0, 0)
+      if ($c -gt $chunkRows) { $chunkRows = $c }
+    }
+  }
+  "    下载中: 停止可用=$([W]::IsWindowEnabled($byId[1011])) (期望 True)  开始下载可用=$([W]::IsWindowEnabled($byId[1010])) (期望 False)  分块行=$chunkRows"
+  if ($Shot -ne '' -and -not $shotDone -and $rows -ge 1) { Save-Shot $hwnd $Shot; $shotDone = $true }
 }
 if ($Shot -ne '' -and -not $shotDone) { Save-Shot $hwnd $Shot }
 Write-Host "=== 4) 点击“停止” ==="

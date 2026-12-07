@@ -19,6 +19,9 @@ if ($Tmp -eq '') { $Tmp = Join-Path $env:TEMP 'amdl-cli-test' }
 if (-not (Test-Path $Exe)) { Write-Host "找不到可执行文件: $Exe（先跑 .\build.ps1）"; exit 1 }
 New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
 Remove-Item "$Tmp\*" -Recurse -Force -ErrorAction SilentlyContinue
+# 断言里要匹配中文输出：控制台必须按 UTF-8 解码，否则 amdl 的中文会按 OEM 代码页变成乱码
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+$OutputEncoding = [Text.Encoding]::UTF8
 
 $failed = @()
 function Chk([bool]$ok, [string]$name, [string]$detail = '') {

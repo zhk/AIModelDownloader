@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -81,6 +82,7 @@ enum {
   IDC_CHUNKS_BASE = 1420,  // + 文件序号：每个 Tab 页自己的分块列表
   IDC_SETTINGS_OK = 1450,
   IDC_SETTINGS_CANCEL,
+  IDC_BAR_FILE = 1470,  // 右侧详情区：当前文件的进度条（追加在末尾，不改已有 ID）
 };
 
 enum {
@@ -109,8 +111,14 @@ struct App {
   HWND hBar = nullptr, hStatus = nullptr;
   HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
   HWND hSettings = nullptr;
+  HWND hBarFile = nullptr;  // 当前文件的进度条（右侧详情区顶部）
   std::vector<HWND> chunkLists;  // 与 Tab 页一一对应，每个文件一个分块列表
   std::vector<int> tabFiles;     // Tab 页 -> 文件序号
+  // 刷新时只改变化的单元格，避免每次清空重建（否则 Tab 页会闪烁）
+  std::vector<std::vector<std::wstring>> chunkCache;  // [Tab 页][行*列+列] 上次写入的文本
+  std::vector<std::wstring> fileCache;                // 左侧文件列表，扁平 [行*列+列]
+  int shownChunk = -1;  // 当前显示的分块列表下标，-1 = 全部隐藏
+  bool barFileShown = false;  // 文件进度条当前是否可见（避免每帧 ShowWindow）
   HWND hLblModels = nullptr, hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
   HWND hLblMaxTime = nullptr, hLblFilter = nullptr, hLblToken = nullptr;
   HWND hLblSite = nullptr, hLblFiles = nullptr, hLblChunks = nullptr, hLblLog = nullptr;
@@ -186,17 +194,6 @@ static int editInt(HWND h, int def) {
 }
 
 static std::wstring F(const std::string& utf8) { return W(utf8); }
-
-static std::wstring barText(double frac, int width) {
-  if (width < 4) width = 4;
-  if (!(frac >= 0.0)) frac = 0.0;
-  if (frac > 1.0) frac = 1.0;
-  int filled = (int)(frac * width + 0.49);
-  std::wstring s = L"[";
-  for (int i = 0; i < width; ++i) s += (i < filled ? L"\x2588" : L"\x2591");
-  s += L"]";
-  return s;
-}
 
 static std::wstring pctText(double f) {
   char b[24];
@@ -425,7 +422,19 @@ static const wchar_t* fileStatusText(const SnapFile& sf) {
   return L"等待";
 }
 
+// 列表刷新时只写“变了的单元格”：每 250ms 全量重写会让 Tab 页里的分块列表闪烁
+static const int kFileCols = 5;
+static const int kChunkCols = 7;
+
 static void setRow(HWND list, int row, int col, const std::wstring& text) {
+  ListView_SetItemText(list, row, col, (LPWSTR)text.c_str());
+}
+
+static void setCell(HWND list, int row, int col, const std::wstring& text, std::vector<std::wstring>& cache) {
+  size_t k = (size_t)row * (size_t)kChunkCols + (size_t)col;
+  if (k >= cache.size()) cache.resize(k + 1);
+  if (cache[k] == text) return;
+  cache[k] = text;
   ListView_SetItemText(list, row, col, (LPWSTR)text.c_str());
 }
 
@@ -460,6 +469,8 @@ static void rebuildTabs() {
   for (HWND lv : g.chunkLists) DestroyWindow(lv);
   g.chunkLists.clear();
   g.tabFiles.clear();
+  g.chunkCache.clear();
+  g.shownChunk = -1;
   TabCtrl_DeleteAllItems(g.hTabs);
   TCITEMW ti{};
   ti.mask = TCIF_TEXT | TCIF_PARAM;
@@ -470,56 +481,86 @@ static void rebuildTabs() {
     TabCtrl_InsertItem(g.hTabs, i, &ti);
     HWND lv = mkList(g.hMain, IDC_CHUNKS_BASE + i, g.mono);
     addCol(lv, 0, L"分块", 48);
-    addCol(lv, 1, L"状态", 56);
-    addCol(lv, 2, L"进度", 110);
-    addCol(lv, 3, L"已下载", 70);
-    addCol(lv, 4, L"大小", 70);
+    addCol(lv, 1, L"状态", 60);
+    addCol(lv, 2, L"进度", 62);
+    addCol(lv, 3, L"已下载", 80);
+    addCol(lv, 4, L"大小", 80);
     addCol(lv, 5, L"站点", 90);
     addCol(lv, 6, L"错误", 160);
+    ShowWindow(lv, SW_HIDE);  // 只显示当前文件那一页，避免多个列表叠在一起
     g.chunkLists.push_back(lv);
     g.tabFiles.push_back(i);
   }
+  g.chunkCache.assign((size_t)n, {});
   layoutChunkPanes();
 }
 
 static void syncChunks() {
-  for (HWND lv : g.chunkLists) {
-    ListView_DeleteAllItems(lv);
-    ShowWindow(lv, SW_HIDE);
+  int want = -1;
+  if (g.selFile >= 0 && g.engine && (size_t)g.selFile < g.engine->fileCount()) want = findTabForFile(g.selFile);
+  if (want >= (int)g.chunkLists.size()) want = -1;
+  if (g.chunkCache.size() < g.chunkLists.size()) g.chunkCache.resize(g.chunkLists.size());
+  if (want != g.shownChunk) {  // 只在切换文件时显示/隐藏；每帧都 ShowWindow 会闪烁
+    if (g.shownChunk >= 0 && g.shownChunk < (int)g.chunkLists.size())
+      ShowWindow(g.chunkLists[(size_t)g.shownChunk], SW_HIDE);
+    if (want >= 0) ShowWindow(g.chunkLists[(size_t)want], SW_SHOW);
+    g.shownChunk = want;
   }
-  if (g.hLblChunks) SetWindowTextW(g.hLblChunks, L"未选择文件");
-  if (g.selFile < 0 || !g.engine || (size_t)g.selFile >= g.engine->fileCount()) return;
-  int tab = findTabForFile(g.selFile);
-  if (tab < 0 || tab >= (int)g.chunkLists.size()) return;
-  HWND list = g.chunkLists[(size_t)tab];
-  ShowWindow(list, SW_SHOW);
+  if (g.hBarFile) {
+    bool show = want >= 0;
+    if (show != g.barFileShown) {  // 同样避免每帧 ShowWindow 造成闪烁
+      ShowWindow(g.hBarFile, show ? SW_SHOW : SW_HIDE);
+      g.barFileShown = show;
+    }
+    if (!show) SendMessageW(g.hBarFile, PBM_SETPOS, 0, 0);
+  }
+  if (want < 0) {
+    if (g.hLblChunks) SetWindowTextW(g.hLblChunks, L"未选择文件");
+    return;
+  }
+  HWND list = g.chunkLists[(size_t)want];
+  std::vector<std::wstring>& cache = g.chunkCache[(size_t)want];
   SnapFile sf = g.engine->snapshot((size_t)g.selFile, 100000);
-  int total = 0, done = 0;
-  for (auto& c : sf.chunks) {
-    LVITEMW it{};
-    it.mask = LVIF_TEXT;
-    it.iItem = ListView_GetItemCount(list);
+  // 引擎把“进行中”的分块排在前面，行号会乱跳；这里按分块号固定顺序，行才稳定
+  std::stable_sort(sf.chunks.begin(), sf.chunks.end(),
+                   [](const SnapChunk& a, const SnapChunk& b) { return a.index < b.index; });
+
+  int rows = (int)sf.chunks.size();
+  int have = ListView_GetItemCount(list);
+  if (have != rows) {  // 只有行数变化时才增删行，其余情况原地改文本
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    for (int i = have - 1; i >= rows; --i) ListView_DeleteItem(list, i);
+    for (int i = have; i < rows; ++i) {
+      LVITEMW it{};
+      it.mask = LVIF_TEXT;
+      it.iItem = i;
+      it.pszText = (LPWSTR)L"";
+      ListView_InsertItem(list, &it);
+    }
+    cache.clear();
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+  }
+  for (int r = 0; r < rows; ++r) {
+    const SnapChunk& c = sf.chunks[(size_t)r];
     wchar_t idx[24];
     swprintf(idx, 24, L"#%02d", c.index + 1);
-    it.pszText = idx;
-    int row = ListView_InsertItem(list, &it);
     const wchar_t* stt = c.state == 2 ? L"完成" : (c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待"));
     double f = c.size > 0 ? (double)c.done / (double)c.size : 0.0;
-    setRow(list, row, 1, stt);
-    setRow(list, row, 2, barText(f, 12) + L" " + pctText(f));
-    setRow(list, row, 3, F(u::fmtBytes((double)c.done)));
-    setRow(list, row, 4, F(u::fmtBytes((double)c.size)));
-    setRow(list, row, 5, F(c.site));
-    setRow(list, row, 6, F(c.err));
-    ++total;
-    if (c.state == 2) ++done;
+    setCell(list, r, 0, idx, cache);
+    setCell(list, r, 1, stt, cache);
+    setCell(list, r, 2, pctText(f), cache);
+    setCell(list, r, 3, F(u::fmtBytes((double)c.done)), cache);
+    setCell(list, r, 4, F(u::fmtBytes((double)c.size)), cache);
+    setCell(list, r, 5, F(c.site), cache);
+    setCell(list, r, 6, F(c.err), cache);
   }
+  double frac = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
+  if (g.hBarFile) SendMessageW(g.hBarFile, PBM_SETPOS, (LPARAM)(int)(frac * 1000.0), 0);
   if (g.hLblChunks) {
-    std::wstring lbl = W(sf.name) + L"  [" + fileStatusText(sf) + L"]  " +
-                       F(u::fmtBytes((double)sf.done)) + L" / " + F(u::fmtBytes((double)sf.size)) + L"  " +
-                       F(u::fmtSpeed(sf.speed)) + L"  分块 " + std::to_wstring(done) + L"/" +
-                       std::to_wstring(total);
-    if (!sf.error.empty() || !sf.skipReason.empty()) lbl += L"  " + F(sf.skipped ? sf.skipReason : sf.error);
+    // 状态/大小/速度/分块已经在左侧文件列表里显示，这里只留文件名（Tab 标签会截断）和错误原因
+    std::wstring lbl = W(sf.name);
+    if (!sf.error.empty() || !sf.skipReason.empty()) lbl += L"   " + F(sf.skipped ? sf.skipReason : sf.error);
     SetWindowTextW(g.hLblChunks, lbl.c_str());
   }
 }
@@ -547,6 +588,7 @@ static void syncFiles() {
   size_t n = g.engine->fileCount();
   if ((size_t)ListView_GetItemCount(g.hFiles) != n) {
     ListView_DeleteAllItems(g.hFiles);
+    g.fileCache.clear();
     for (size_t i = 0; i < n; ++i) {
       LVITEMW it{};
       it.mask = LVIF_TEXT | LVIF_PARAM;
@@ -567,11 +609,23 @@ static void syncFiles() {
       selectFile(g.selFile, false);
     }
   }
+  g.fileCache.resize(n * (size_t)kFileCols);
   for (size_t i = 0; i < n; ++i) {
-    SnapFile sf = g.engine->snapshot(i, 0);
+    SnapFile sf = g.engine->snapshot(i, 0);  // total / completed 是引擎里的分块计数，不取分块明细
     double f = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
-    setRow(g.hFiles, (int)i, 0, F(sf.name));
-    setRow(g.hFiles, (int)i, 1, pctShortText(f));  // 左栏只显示百分比
+    std::wstring cells[kFileCols] = {
+        F(sf.name),
+        fileStatusText(sf),
+        pctText(f),
+        F(sf.complete || sf.skipped || sf.canceled ? "--" : u::fmtSpeed(sf.speed)),
+        std::to_wstring(sf.completed) + L"/" + std::to_wstring(sf.total),
+    };
+    size_t k = i * (size_t)kFileCols;
+    for (int col = 0; col < kFileCols; ++col) {
+      if (g.fileCache[k + (size_t)col] == cells[col]) continue;
+      g.fileCache[k + (size_t)col] = cells[col];
+      setRow(g.hFiles, (int)i, col, cells[col]);
+    }
   }
   if (g.hLblFiles) {
     SetWindowTextW(g.hLblFiles, (L"文件列表：" + std::to_wstring(n) + L" 个（双击定位）").c_str());
@@ -607,12 +661,11 @@ static void refreshProgress() {
     s = L"全部完成  ";
   else
     s = L"就绪  ";
-  s += barText(frac, 16) + L" " + pctText(frac);
+  s += pctShortText(frac);  // 进度条控件已经在旁边，状态行里不再拼字符进度条
   s += L"  " + F(u::fmtBytes((double)td)) + L" / " + F(u::fmtBytes((double)ts));
   s += L"  " + F(u::fmtSpeed(speed));
   s += L"  连接 " + std::to_wstring(g.engine->activeConnections());
-  s += L"  分块 " + std::to_wstring(g.engine->totalChunksDone()) + L"/" +
-       std::to_wstring(g.engine->totalChunks());
+  // “分块 已完成/总数”已在左侧文件列表按文件显示，这里不再重复一遍
   if (eta >= 0) s += L"  剩余 " + F(u::fmtDuration(eta));
   SetWindowTextW(g.hStatus, s.c_str());
   syncFiles();
@@ -620,8 +673,10 @@ static void refreshProgress() {
 }
 
 static void setRunningUi(bool running) {
-  HWND fixed_[] = {g.hStart, g.hStop, g.hSpecs, g.hOut, g.hBrowse, g.hRecent};
-  for (HWND h : fixed_) EnableWindow(h, !running);
+  // 下载中锁住输入相关控件；“停止”必须在下载中可点（以前被一起禁用了，等于没法停）
+  HWND offWhileRunning[] = {g.hStart, g.hSpecs, g.hOut, g.hBrowse, g.hRecent, g.hClear};
+  for (HWND h : offWhileRunning) EnableWindow(h, !running);
+  EnableWindow(g.hStop, running);
 }
 
 // ---------------------------------------------------------------- 下载线程
@@ -932,6 +987,28 @@ static void saveConfig() {
 
 // ---------------------------------------------------------------- 独立设置窗口
 
+// 设置窗口居中到主窗口（并夹在所在显示器的工作区内）。
+// 不能用 CW_USEDEFAULT：那样会跑到显示器左上角，离应用很远。
+static void placeSettingsWindow() {
+  if (!g.hSettings || !g.hMain) return;
+  RECT rc{};
+  GetWindowRect(g.hMain, &rc);
+  RECT wa = rc;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(MonitorFromWindow(g.hMain, MONITOR_DEFAULTTONEAREST), &mi)) wa = mi.rcWork;
+  int w = Sc(620), ht = Sc(290);
+  if (w > wa.right - wa.left - Sc(24)) w = wa.right - wa.left - Sc(24);
+  if (ht > wa.bottom - wa.top - Sc(24)) ht = wa.bottom - wa.top - Sc(24);
+  int x = rc.left + ((rc.right - rc.left) - w) / 2;
+  int y = rc.top + ((rc.bottom - rc.top) - ht) / 2;
+  if (x > wa.right - Sc(8) - w) x = wa.right - Sc(8) - w;
+  if (y > wa.bottom - Sc(8) - ht) y = wa.bottom - Sc(8) - ht;
+  if (x < wa.left + Sc(8)) x = wa.left + Sc(8);
+  if (y < wa.top + Sc(8)) y = wa.top + Sc(8);
+  SetWindowPos(g.hSettings, HWND_TOP, x, y, w, ht, SWP_NOACTIVATE);
+}
+
 static void openSettings() {
   if (g.running) {
     MessageBoxW(g.hMain, L"下载进行中不能修改设置，请先停止。", L"提示", MB_ICONINFORMATION);
@@ -940,6 +1017,7 @@ static void openSettings() {
   if (!g.hSettings) return;
   g.settingsBackup = g.st;
   applySettingsToControls();
+  placeSettingsWindow();
   ShowWindow(g.hSettings, SW_SHOW);
   EnableWindow(g.hMain, FALSE);
   SetForegroundWindow(g.hSettings);
@@ -1099,10 +1177,11 @@ static void layout(HWND h, int cw, int ch) {
   if (logH < Sc(50)) logH = Sc(50);
 
   int availW = cw - 2 * x - m;
-  int leftW = (int)(availW * 0.38f);
-  if (leftW < Sc(280)) leftW = Sc(280);
+  // 左侧要显示 文件/状态/进度/速度/分块 五列，分多一点宽度
+  int leftW = (int)(availW * 0.44f);
+  if (leftW < Sc(420)) leftW = Sc(420);
   if (leftW > availW - Sc(300)) leftW = availW - Sc(300);
-  if (leftW < Sc(200)) leftW = Sc(200);
+  if (leftW < Sc(220)) leftW = Sc(220);
   int rx = x + leftW + m;
   int rightW = cw - x - rx;
 
@@ -1113,7 +1192,12 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hCancelFile, fx + fileBtnW + m, y, fileBtnW, fileRowH, TRUE);
   MoveWindow(g.hFiles, x, y + fileRowH + gap, leftW, listH, TRUE);
 
-  MoveWindow(g.hLblChunks, rx, y, rightW, fileRowH, TRUE);  // 当前文件摘要
+  // 当前文件摘要 + 该文件的进度条（普通进度条控件，不用字符拼）
+  int fbarW = Sc(200);
+  if (fbarW > rightW / 2) fbarW = rightW / 2;
+  if (fbarW < Sc(60)) fbarW = Sc(60);
+  MoveWindow(g.hLblChunks, rx, y, rightW - fbarW - m, fileRowH, TRUE);
+  MoveWindow(g.hBarFile, rx + rightW - fbarW, y + Sc(4), fbarW, Sc(16), TRUE);
   MoveWindow(g.hTabs, rx, y + fileRowH + gap, rightW, listH, TRUE);
   layoutChunkPanes();
 
@@ -1210,14 +1294,22 @@ static void onCreate(HWND h) {
                               (HMENU)(INT_PTR)IDC_STATUS, GetModuleHandleW(nullptr), nullptr);
   SendMessageW(g.hStatus, WM_SETFONT, (WPARAM)g.font, TRUE);
 
+  // 当前文件的进度条（放在右侧详情区标题行，分块列表里只显示百分比）
+  g.hBarFile = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 10, 10, h,
+                               (HMENU)(INT_PTR)IDC_BAR_FILE, GetModuleHandleW(nullptr), nullptr);
+  SendMessageW(g.hBarFile, PBM_SETRANGE32, 0, 1000);
+
   mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"文件列表（双击定位）");
   g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止选中", false);
   g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消选中", false);
   EnableWindow(g.hStopFile, FALSE);
   EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
-  addCol(g.hFiles, 0, L"文件", 260);
-  addCol(g.hFiles, 1, L"进度", 80);
+  addCol(g.hFiles, 0, L"文件", 150);
+  addCol(g.hFiles, 1, L"状态", 58);
+  addCol(g.hFiles, 2, L"进度", 56);
+  addCol(g.hFiles, 3, L"速度", 78);
+  addCol(g.hFiles, 4, L"分块", 60);
 
   mkStatic(h, &g.hLblChunks, IDC_LBL_CHUNKS, L"未选择文件");
   g.hTabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP, 0, 0,
@@ -1283,6 +1375,7 @@ static void onCreate(HWND h) {
   g.fileToken = g.st.token;
   g.savedOutDir = u::trim(editText(g.hOut));
   g.logSeq = lg::seqNow();
+  setRunningUi(false);  // 空闲时“停止”先禁用，下载中才变亮
   lg::info("图形界面已启动");
   SetTimer(h, kTimerRefresh, 250, nullptr);
 }

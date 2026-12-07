@@ -94,12 +94,20 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 ### 3.4 GUI 相关
 
-- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+；
+- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+、1470；
   设置窗 1005~1009、1013/1014、1200~1203、1300+、1450/1451；菜单 2001~）。新增控件请**追加到枚举末尾**，
   不要插队，否则测试脚本的映射全部错位。
+- **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 按分块号 `stable_sort` 固定行顺序，
+  行数不变时用 `setCell()` 只写文本变了的单元格；显示/隐藏列表与文件进度条只在切换文件时做一次
+  （`g.shownChunk` / `g.barFileShown`）。左列表同理用 `g.fileCache`。
+- **进度显示一律用 `msctls_progress32`**（`IDC_BAR` 总进度、`IDC_BAR_FILE` 当前文件），列表与状态栏里只写百分比文本，
+  不要再用 `█░` 拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
+- `setRunningUi()`：下载中 `IDC_STOP` 必须 `EnableWindow(TRUE)`（曾被连带禁用导致停不下来）；
+  下载中禁用的是 `IDC_START` / 输入框 / 目录框 / `浏览…` / `最近…` / `清除列表`。
+- 设置窗口不能用 `CW_USEDEFAULT` 定位（会跑到显示器左上角），打开前调 `placeSettingsWindow()` 居中到主窗口。
 - 主窗口与设置窗口是两个注册的窗口类：`AmdlGuiWindowClass` / `AmdlSettingsWindowClass`。
   设置窗平时隐藏，由菜单命令 `IDM_SETTINGS`（2011）显示并禁用主窗；`确定`=提交+自动保存，`取消`=还原快照。
-- 主窗口下半区左侧是文件列表（文件名 + 百分比），右侧 `SysTabControl32` 每个文件一页，页内一个
+- 主窗口下半区左侧是文件列表（`文件 / 状态 / 进度 / 速度 / 分块` 五列，`kFileCols = 5`），右侧 `SysTabControl32` 每个文件一页，页内一个
   `SysListView32` 显示该文件的分块；`rebuildTabs()` 在文件数变化时重建，`selectFile()` 双向同步左侧行与 Tab。
 - 文件列表标题行右侧的 `停止选中`/`取消选中` 调 `Engine::requestStopFile(idx, discard)`：停止保留 `.part/.state`，
   取消删除断点；只能影响选中的那一个文件，`saveStateAll()` 会跳过已取消删除的文件。
