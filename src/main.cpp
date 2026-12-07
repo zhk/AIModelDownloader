@@ -40,6 +40,7 @@ void usage(const char* argv0) {
       "  org/仓库                       下载整个仓库的模型文件(可用 --include 过滤)\n"
       "  org/仓库/*.safetensors         通配符\n"
       "  https://...                    任意直接 URL\n"
+      "  文件名.ext                     按文件名搜索（含常见重打包仓库规则）\n"
       "  仓库名@修订版/文件             例: org/repo@main/config.json\n\n"
       "选项:\n"
       "  -o, --out DIR        下载目录 (默认 settings.ini 的 out_dir)\n"

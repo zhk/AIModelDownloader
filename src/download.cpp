@@ -35,6 +35,38 @@ Engine::Engine(const Settings& st, const SiteRegistry& reg) : st_(st), reg_(reg)
 
 Engine::~Engine() {}
 
+void Engine::cancelAllJobs() {
+  cancel_.store(true);
+  for (auto& j : jobs_) j->cancelRequested.store(true);
+  qCv_.notify_all();
+}
+
+void Engine::requestCancel() { cancelAllJobs(); }
+
+bool Engine::requestStopFile(size_t idx, bool discard) {
+  if (idx >= jobs_.size()) return false;
+  FileJob& f = *jobs_[idx];
+  if (f.skipped || f.complete.load() || f.cancelRequested.load()) return false;
+  f.cancelRequested.store(true);
+  f.discardOnCancel = discard;
+  f.canceledByUser.store(true);
+  {
+    // 把还没开始的任务从队列摘掉；已经在下载的块由 HTTP cancel 中断
+    std::lock_guard<std::mutex> lk(qMu_);
+    for (auto it = q_.begin(); it != q_.end();) {
+      if (it->file == (int)idx) {
+        it = q_.erase(it);
+        --remaining_;
+      } else {
+        ++it;
+      }
+    }
+  }
+  qCv_.notify_all();
+  lg::warn(f.res.fileName() + (discard ? " 已请求取消（将删除断点）" : " 已请求停止（保留断点）"));
+  return true;
+}
+
 bool Engine::addFile(Resolved&& res, std::vector<std::string>* notes) {
   std::unique_ptr<FileJob> up = std::make_unique<FileJob>();
   up->res = std::move(res);
@@ -227,8 +259,11 @@ void Engine::saveState(FileJob& f) {
 }
 
 void Engine::saveStateAll() {
-  for (auto& j : jobs_)
-    if (!j->skipped && !j->complete) saveState(*j);
+  for (auto& j : jobs_) {
+    // 用户点了“取消选中”的文件不能再把 .state 写回来
+    if (j->skipped || j->complete || j->discarded || (j->discardOnCancel && j->cancelRequested)) continue;
+    saveState(*j);
+  }
 }
 
 int Engine::pickSourceLocked(FileJob& f, size_t ci) {
@@ -312,7 +347,7 @@ bool Engine::downloadChunk(FileJob& f, size_t ci, int srcIdx, std::string* err) 
   http::Request rq;
   rq.url = s.url;
   rq.decompress = false;
-  rq.cancel = &cancel_;
+  rq.cancel = &f.cancelRequested;  // 全局停止会同步置位所有文件；这里支持单文件停止/取消
   if (useRange) {
     rq.rangeStart = start;
     rq.rangeEnd = end;
@@ -324,7 +359,7 @@ bool Engine::downloadChunk(FileJob& f, size_t ci, int srcIdx, std::string* err) 
   std::string werr;
 
   auto cb = [&](const char* data, size_t len, long long off) -> bool {
-    if (cancel_.load()) return false;
+    if (cancel_.load() || f.cancelRequested.load()) return false;
     LARGE_INTEGER li;
     li.QuadPart = off;
     if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) {
@@ -359,7 +394,7 @@ bool Engine::downloadChunk(FileJob& f, size_t ci, int srcIdx, std::string* err) 
     *err = werr;
     return false;
   }
-  if (cancel_.load()) {
+  if (cancel_.load() || f.cancelRequested.load()) {
     *err = "已取消";
     return false;
   }
@@ -395,6 +430,12 @@ void Engine::workerLoop() {
     }
     if (t.file < 0 || t.file >= (int)jobs_.size()) continue;
     FileJob& f = *jobs_[(size_t)t.file];
+    if (f.cancelRequested.load()) {
+      // 与 requestStopFile 的清队列存在竞争：任务已出队时在这里补扣计数
+      std::lock_guard<std::mutex> lk(qMu_);
+      --remaining_;
+      continue;
+    }
 
     {
       std::lock_guard<std::mutex> lk(f.mu);
@@ -418,9 +459,9 @@ void Engine::workerLoop() {
         c.lastError.clear();
         ++f.nDone;
         terminal = true;
-      } else if (cancel_.load()) {
+      } else if (cancel_.load() || f.cancelRequested.load()) {
         c.state = 0;
-        terminal = true;  // 任务不再重试
+        terminal = true;  // 任务不再重试，保留已完成分块的断点
       } else {
         c.lastError = err;
         ++c.retries;
@@ -456,12 +497,13 @@ void Engine::workerLoop() {
     if (requeue) {
       int waitMs = std::min(8000, 400 * (1 + nt.attempt));
       int64_t until = u::nowMs() + waitMs;
-      while (u::nowMs() < until && !cancel_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      while (u::nowMs() < until && !cancel_.load() && !f.cancelRequested.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
     {
       std::lock_guard<std::mutex> lk(qMu_);
-      if (requeue && !cancel_.load() && !stopWorkers_) {
+      if (requeue && !cancel_.load() && !f.cancelRequested.load() && !stopWorkers_) {
         q_.push_back(nt);
       } else if (terminal) {
         --remaining_;
@@ -496,11 +538,11 @@ int Engine::run(const std::atomic<bool>* cancelRequested) {
       lk.unlock();
       if (cancelRequested && cancelRequested->load()) {
         lg::info("收到取消请求，正在停止…");
-        cancel_.store(true);
+        cancelAllJobs();
       }
       if (deadline && u::nowMs() >= deadline) {
         lg::warn("已达到 --max-time 时限，停止（分块进度已保存，可续传）");
-        cancel_.store(true);
+        cancelAllJobs();
       }
       if (u::nowMs() - lastSave > 5000) {
         saveStateAll();
@@ -516,7 +558,7 @@ int Engine::run(const std::atomic<bool>* cancelRequested) {
   finishFiles();
   saveStateAll();
 
-  if (cancel_.load()) return 130;
+  if (cancel_.load() || hasCanceledFiles()) return 130;
   int bad = 0;
   for (auto& j : jobs_)
     if (j->failedFlag) ++bad;
@@ -527,6 +569,19 @@ void Engine::finishFiles() {
   for (auto& j : jobs_) {
     FileJob& f = *j;
     if (f.skipped || f.complete) continue;
+    if (f.cancelRequested.load()) {
+      f.canceledByUser.store(true);
+      if (f.discardOnCancel) {
+        DeleteFileW(u::utf8ToWide(f.partPath).c_str());
+        DeleteFileW(u::utf8ToWide(f.statePath).c_str());
+        f.discarded.store(true);
+        lg::warn("已取消并删除断点: " + f.res.fileName());
+      } else {
+        saveState(f);
+        lg::warn("已停止，保留断点可续传: " + f.res.fileName());
+      }
+      continue;
+    }
     bool allDone = (size_t)f.nDone.load() == f.chunks.size();
     if (!allDone) {
       if (!cancel_.load() && !f.failedFlag) {
@@ -644,6 +699,18 @@ double Engine::totalSpeed() const { return globalMeter_.rate(); }
 
 int Engine::activeConnections() const { return connections_.load(); }
 
+bool Engine::hasCanceledFiles() const {
+  for (auto& j : jobs_)
+    if (j->canceledByUser.load()) return true;
+  return false;
+}
+
+bool Engine::hasDiscardedFiles() const {
+  for (auto& j : jobs_)
+    if (j->discarded.load()) return true;
+  return false;
+}
+
 int Engine::runningFiles() const {
   int n = 0;
   for (auto& j : jobs_)
@@ -669,6 +736,8 @@ SnapFile Engine::snapshot(size_t idx, size_t maxChunks) const {
   sf.failed = f.failedFlag.load();
   sf.hashing = f.hashing.load();
   sf.shaOk = f.shaOk.load();
+  sf.canceled = f.canceledByUser.load() || f.cancelRequested.load();
+  sf.discarded = f.discarded.load();
   sf.error = f.finalError;
   sf.skipReason = f.skipReason;
   for (auto& s : f.res.sources) {

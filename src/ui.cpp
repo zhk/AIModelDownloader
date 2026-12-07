@@ -271,6 +271,7 @@ bool interactive(std::vector<std::string>& specs, Settings& st, const std::strin
   printf("  org/仓库                        下载整个仓库的模型文件\n");
   printf("  org/仓库/*.safetensors          通配符\n");
   printf("  https://...                     直接 URL\n");
+  printf("  文件名.ext                      按文件名搜索仓库\n");
   printf("输入> \n");
   for (;;) {
     std::string line;

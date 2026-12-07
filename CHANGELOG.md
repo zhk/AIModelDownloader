@@ -2,6 +2,18 @@
 
 格式参考 Keep a Changelog；版本号只在功能里程碑处递增。
 
+## [未发布]
+
+### 新增
+
+- 纯文件名下载新增内置仓库规则：FastH3 的 `fastvideo_fasth3_8step_v2_pruned_*`、
+  `fasth3_omniref_8step_pruned_*`、`fastvideo_fasth3_trim_8step_*` 直接定位到对应 ComfyUI 仓库，
+  不再依赖 HF 仓库搜索（仓库名与权重文件名不一致时搜不到）；规则未命中仍走原搜索流程。
+- 已知仓库的文件列表 API 全不可用时，按 `diffusion_models/` 等 ComfyUI 目录猜路径并探测直链。
+- GUI 文件列表新增 `停止选中` / `取消选中`：只操作选中的那个文件，停止保留断点、取消删除 `.part/.state`，
+  其它文件继续下载；输入框标题简化为“大模型名字（一行一个）”。
+- `test-gui.ps1 -PerFileTest`：验证按文件停止/取消的退出码与断点文件状态。
+
 ## [1.1.0] - 2026-12-06
 
 ### 新增

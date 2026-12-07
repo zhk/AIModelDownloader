@@ -50,13 +50,13 @@ msctls_progress32），不用任何 GUI 库；界面样式靠 `#pragma comment(l
 
 | 区域 | 内容 |
 | --- | --- |
-| 模型 / 仓库 | 一行一个，写法与控制台版完全相同（文件 / 仓库 / `*.gguf` 通配符 / 直接 URL） |
+| 大模型名字 | 一行一个；提示只写“大模型名字”，实际仍兼容 `org/仓库/文件`、仓库、`*.gguf` 通配符和直接 URL |
 | 下载目录 | 目录输入框 + `浏览…`（SHBrowseForFolder）+ `最近…`（最近用过的 8 个目录）+ `打开目录`（explorer 打开） |
 | 参数 | 线程数、分块MB、停止秒（到时间自动停止）、文件过滤、HF token（密码框） |
 | 站点 | 每个站点一个勾选框，勾选结果就是 `settings.ini` 里的 `sites` |
 | 选项 | 断点续传 / sha256 校验 / 按仓库建子目录 / 覆盖已存在文件 |
 | 总进度 | 进度条 + 一行状态：百分比、已下载/总大小、速度、活动连接数、`分块 已完成/总数`、剩余时间 |
-| 文件列表 | 每个文件一行：状态、文件名、字符进度条、已下载、大小、速度、分块计数、说明；**双击一行**在资源管理器中定位 |
+| 文件列表 | 每个文件一行：状态、文件名、字符进度条、已下载、大小、速度、分块计数、说明；**双击一行**在资源管理器中定位；标题行右侧有 `停止选中` / `取消选中` |
 | 分块列表 | 选中文件的每个分块一行：`#序号`、状态、进度条、已下载、大小、**来源站点**、错误原因；标题行显示“共 N 块，已完成 M” |
 | 日志 | 只读文本框，实时追加（与 `download.log` 同一份日志） |
 
@@ -76,9 +76,11 @@ build\amdlg.exe --config D:\cfg\settings.ini                              # 用�
   （退出码 = 结果码，便于脚本 / 计划任务）；两者同时用时若模型为空不会弹框，直接以退出码 1 结束
 - `--out / -t / -c / -s / -i / --token / --rev / --tree / --force / --no-resume / --no-verify / --max-time`
   都会预填到界面对应控件，之后仍可手工修改
-- 点“停止”只停止未完成的分块，已完成的分块保留在 `.part/.state` 里，再点“开始下载”即续传
+- 点“停止”停止全部文件；在文件列表里选中某一行再点 `停止选中` 只停该文件，保留 `.part/.state` 可续传；
+  点 `取消选中` 则停该文件并删除它的 `.part/.state`（其它文件不受影响）
 - 关闭窗口时若仍在下载，会先取消并等待下载线程结束再退出（不会留下损坏文件）
-- 自测脚本：`.\test-gui.ps1`（枚举控件、模拟点击开始/停止、检查 `.part/.state` 与断点续传、检查保存的设置）
+- 自测脚本：`.\test-gui.ps1`（枚举控件、模拟点击开始/停止、检查 `.part/.state` 与断点续传、检查保存的设置）；
+  加 `-PerFileTest` 额外验证 `停止选中`（保留断点）/ `取消选中`（删除断点）
 
 ### 自动记住下载目录 / 模型（无需点“保存设置”）
 
@@ -194,6 +196,9 @@ build\amdl.exe Qwen/Qwen2.5-0.5B-Instruct/model.safetensors Qwen/Qwen2.5-0.5B-In
 build\amdl.exe --list  Qwen/Qwen2.5-0.5B-Instruct
 build\amdl.exe --info  Qwen/Qwen2.5-0.5B-Instruct/model.safetensors
 
+# 只给文件名：先按内置规则定位仓库（如 FastH3 重打包权重），再回退到文件名搜索
+build\amdl.exe --info  fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors
+
 # 只下载 HuggingFace 上需要 token 的模型
 build\amdl.exe meta-llama/Llama-3.2-1B --token hf_xxx     # 或设环境变量 HF_TOKEN
 ```
@@ -277,12 +282,14 @@ tokenizer.json.state    JSON：{size, chunk, [[分块号, 状态, 已写字节],
 | **GUI**：分块列表 | 同一文件的分块分别标注 hf / hf-mirror 来源，进度独立刷新 |
 | **GUI**：通配符 `Xenova/bert-base-uncased/*.onnx` | 解析出 8 个文件并同时排队下载 |
 | 图标/版本信息：MSVC、clang、CMake 三种编译 | `res\app.rc` 都成功链接，标题栏/任务栏显示自定义图标，`ProductName = AIModelDownloader` |
-| 一键脚本 `.\test-cli.ps1` | 19 项用例全通过（帮助 / `--init` 6 项 / 下载 + 两个 sha256 / 跳过 / `--list` / `--info` / 失败路径 / `--tree` / 自定义站点） |
-| 一键脚本 `.\test-gui.ps1` | 退出码 0：控件齐全 → 保存设置 → 下载 → 停止(130) → 续传 + sha256 → 检查自动保存的 `out_dir` / `recent_dirs` / `last_models` |
+| 一键脚本 `.\test-cli.ps1` | 20 项用例全通过（帮助 / `--init` 6 项 / 下载 + 两个 sha256 / 跳过 / `--list` / `--info` / 纯文件名定位 / 失败路径 / `--tree` / 自定义站点） |
+| 一键脚本 `.\test-gui.ps1` | 退出码 0：控件齐全 → 保存设置 → 下载 → 停止(130) → 续传 + sha256 → 检查自动保存的 `out_dir` / `recent_dirs` / `last_models`；`-PerFileTest` 再验证停止选中/取消选中 |
 
 ## 说明与限制
 
-- 搜索功能走 HuggingFace 的搜索 API（ModelScope 无公开搜索接口），因此纯文件名搜索只在 hf/hf-mirror 生效
+- 纯文件名先匹配内置仓库规则（FastH3 的 `*_8step_v2_pruned_*` / `fasth3_omniref_8step_pruned_*` /
+  `fastvideo_fasth3_trim_8step_*`），可以直接定位到 `FastVideo/FastVideo-FastH3-Comfy` 等仓库；
+  规则未命中时才走 HuggingFace 搜索 API（ModelScope 无公开搜索接口），此时纯文件名搜索只在 hf/hf-mirror 生效
 - `--list` 只显示第一个可用站点的文件列表（各站点内容基本一致）
 - 私有/gated 仓库需要 `--token`；魔搭私有仓库暂不支持其登录态
 - 只支持 HTTPS（WinHTTP），代理默认跟随系统设置（`system_proxy = 0` 可关闭）

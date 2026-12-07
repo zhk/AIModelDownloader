@@ -94,8 +94,10 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 ### 3.4 GUI 相关
 
-- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（1001~1019、1100、菜单 2001~）。新增控件请**追加到枚举末尾**
-  （例如 `IDC_RECENT = 1100`），不要插队，否则测试脚本的映射全部错位。
+- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（1001~1019、1100、1400/1401、菜单 2001~）。新增控件请**追加到枚举末尾**
+  （例如 `IDC_RECENT = 1100`、`IDC_STOP_FILE = 1400`），不要插队，否则测试脚本的映射全部错位。
+- 文件列表标题行右侧的 `停止选中`/`取消选中` 调 `Engine::requestStopFile(idx, discard)`：停止保留 `.part/.state`，
+  取消删除断点；只能影响选中的那一个文件，`saveStateAll()` 会跳过已取消删除的文件。
 - 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。
 - 自动化模式（`--autostart` / `--exit-done`）**不允许弹模态框**（会把脚本卡死），需要报错就走日志 + 退出码。
 - 跨进程读取限制（写测试脚本时必须知道）：
@@ -136,14 +138,16 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-cli.ps1`、`.\test-gui.ps1` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确）。
+2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确；
+   停止选中保留断点、取消选中删除断点）。
 3. 改了行为就更新 `README.md`（用法/选项表）与 `CHANGELOG.md`；改了界面可更新 `docs\gui-screenshot.png`。
 4. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果），不要只说“应该可以”。
 5. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。
 
 ## 7. 已知限制（别当成 bug）
 
-- 纯文件名搜索只有 hf/hf-mirror 有搜索 API；ModelScope 无公开搜索。
+- 纯文件名先查 `src/sites.cpp` 的 `kKnownRepoRules`（ComfyUI 重打包仓库名与文件名不一致，HF 仓库搜索搜不到），
+  未命中才走 hf/hf-mirror 的搜索 API；ModelScope 无公开搜索。
 - `--list` / `--info` 只在控制台版有，GUI 版没有。
 - 只支持 HTTPS（WinHTTP）；私有/gated 仓库需 `--token`，ModelScope 登录态不支持。
 - GUI 没有 ANSI 刷新界面，进度靠列表 + 日志窗格 + 状态栏。

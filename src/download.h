@@ -46,6 +46,10 @@ struct FileJob {
   std::atomic<bool> failedFlag{false};
   std::atomic<bool> hashing{false};
   std::atomic<bool> shaOk{false};
+  std::atomic<bool> cancelRequested{false};  // 该文件被停止/取消（中断在途请求）
+  std::atomic<bool> canceledByUser{false};
+  std::atomic<bool> discarded{false};        // 取消且已删除 .part/.state
+  bool discardOnCancel = false;              // true=取消(删断点)，false=停止(留断点)
   std::string finalError;
   u::SpeedMeter meter;
 
@@ -76,6 +80,8 @@ struct SnapFile {
   bool failed = false;
   bool hashing = false;
   bool shaOk = false;
+  bool canceled = false;   // 用户停止/取消该文件
+  bool discarded = false;  // 取消时已删除断点
   std::string sites;
   std::vector<SnapChunk> chunks;
   std::string error;
@@ -103,9 +109,13 @@ class Engine {
   double totalSpeed() const;
   int activeConnections() const;
   bool cancelled() const { return cancel_.load(); }
+  bool hasCanceledFiles() const;
+  bool hasDiscardedFiles() const;
   int runningFiles() const;
 
-  void requestCancel() { cancel_.store(true); }
+  void requestCancel();
+  // 停止/取消单个文件；discard=true 删除 .part/.state（取消），false 保留断点（停止）
+  bool requestStopFile(size_t idx, bool discard = false);
 
  private:
   struct Task {
@@ -129,6 +139,7 @@ class Engine {
   bool verifyFile(FileJob& f, std::string* err);
   int pickSource(FileJob& f, size_t ci) const;
   void wakeWorkers();
+  void cancelAllJobs();
 
   const Settings& st_;
   const SiteRegistry& reg_;

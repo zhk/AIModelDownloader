@@ -6,7 +6,8 @@ param(
   [string]$Tmp = '',
   [string]$Shot = '',
   [string]$Spec = 'Xenova/bert-base-uncased/onnx/model.onnx',
-  [switch]$InspectOnly
+  [switch]$InspectOnly,
+  [switch]$PerFileTest
 )
 $ErrorActionPreference = 'Stop'
 if ($Exe -eq '') { $Exe = Join-Path $PSScriptRoot 'build\amdlg.exe' }
@@ -72,7 +73,7 @@ function Save-Shot([IntPtr]$hwnd, [string]$png) {
 $idMap = @{ 1001 = '模型输入框'; 1002 = '下载目录'; 1003 = '浏览'; 1004 = '打开目录'; 1005 = '线程数'; 1006 = '分块MB';
   1007 = '停止秒'; 1008 = '文件过滤'; 1009 = 'token'; 1010 = '开始下载'; 1011 = '停止'; 1012 = '清除列表';
   1013 = '保存设置'; 1014 = '载入设置'; 1015 = '总进度条'; 1016 = '状态栏'; 1017 = '文件列表'; 1018 = '分块列表';
-  1019 = '日志窗格'; 1100 = '最近目录' }
+  1019 = '日志窗格'; 1100 = '最近目录'; 1400 = '停止选中'; 1401 = '取消选中' }
 
 $LVM_GETITEMCOUNT = 0x1004
 $PBM_GETPOS = 0x0400
@@ -128,7 +129,7 @@ if (Test-Path $cfg) {
 Write-Host "=== 3) 点击“开始下载”，轮询界面状态 ==="
 [W]::Click($hwnd, 1010)
 $shotDone = $false
-for ($i = 0; $i -lt 8; $i++) {
+for ($i = 0; $i -lt 4; $i++) {  # 8 秒就够，避免网速快时下载已完成再点停止
   Start-Sleep -Seconds 2
   $rows = [int][W]::Send($byId[1017], $LVM_GETITEMCOUNT, 0, 0)
   $pos = [int][W]::Send($byId[1015], $PBM_GETPOS, 0, 0)
@@ -162,5 +163,39 @@ Write-Host '=== 6) 检查自动保存的目录/模型（未点“保存设置”
 if (Test-Path $cfg) {
   Get-Content $cfg -Encoding UTF8 | Select-String -Pattern '^(out_dir|recent_dirs|last_models)\s*=' | ForEach-Object { "  $_" }
 } else { Write-Host '!! 未写出配置文件' }
+if ($PerFileTest) {
+  Write-Host '=== 7) 按文件停止 / 取消（-PerFileTest）==='
+  $pf = Join-Path $Tmp 'perfile'
+  New-Item -ItemType Directory -Force -Path $pf | Out-Null
+  $pfCfg = Join-Path $pf 'pf.ini'
+  $cliExe = Join-Path (Split-Path $Exe) 'amdl.exe'  # --init 是控制台版选项，别用 amdlg.exe 启动残留窗口
+  if (Test-Path $cliExe) { & $cliExe --init --config $pfCfg -o $pf -c 4 -t 8 -s hf,hf-mirror,modelscope | Out-Null }
+  $fileName = ($spec -split '/')[-1]
+
+  function Wait-LogThenClick([System.Diagnostics.Process]$proc, [string]$outDir, [int]$btnId) {
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not $proc.HasExited) {
+      Start-Sleep -Milliseconds 500
+      if ((Test-Path "$outDir\download.log") -and (Get-Content "$outDir\download.log" -Raw) -match '开始下载') { break }
+    }
+    if ($proc.HasExited) { "进程提前退出: $($proc.ExitCode)"; return }
+    Start-Sleep -Seconds 2
+    $hwnd = $proc.MainWindowHandle
+    [W]::Click($hwnd, $btnId)
+    if (-not $proc.WaitForExit(60000)) { Write-Host '超时未退出'; Stop-Process -Id $proc.Id -Force }
+  }
+
+  $p3 = Start-Process -FilePath $Exe -ArgumentList @($spec, '--config', $pfCfg, '--autostart', '--exit-done') -PassThru
+  Wait-LogThenClick $p3 $pf 1400
+  "停止选中退出码 = $($p3.ExitCode)  (期望 130)"
+  "停止后 part=$((Test-Path "$pf\$fileName.part")) state=$((Test-Path "$pf\$fileName.state"))  (期望 True True)"
+
+  # 从头下 + 清空日志，否则“开始下载”会匹配到上一轮的旧日志，点击太早导致按钮未生效
+  Remove-Item "$pf\download.log", "$pf\$fileName.part", "$pf\$fileName.state" -Force -ErrorAction SilentlyContinue
+  $p4 = Start-Process -FilePath $Exe -ArgumentList @($spec, '--config', $pfCfg, '--autostart', '--exit-done') -PassThru
+  Wait-LogThenClick $p4 $pf 1401
+  "取消选中退出码 = $($p4.ExitCode)  (期望 130)"
+  "取消后 part=$((Test-Path "$pf\$fileName.part")) state=$((Test-Path "$pf\$fileName.state"))  (期望 False False)"
+}
 Write-Host '--- GUI 日志文件 ---'
 if (Test-Path "$Tmp\download.log") { Get-Content "$Tmp\download.log" -Encoding UTF8 | Select-Object -Last 14 }

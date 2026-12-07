@@ -73,6 +73,10 @@ Chk ($LASTEXITCODE -eq 0 -and $lst -match 'tokenizer\.json') '--list 列出仓�
 $inf = & $Exe --info Qwen/Qwen2.5-0.5B-Instruct/merges.txt --config $cfg 2>&1 | Out-String
 Chk ($LASTEXITCODE -eq 0) '--info 探测成功' ("退出码 " + $LASTEXITCODE)
 
+Write-Host '=== 5b) 纯文件名定位（内置仓库规则）==='
+$byName = & $Exe --info fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors --config $cfg 2>&1 | Out-String
+Chk ($LASTEXITCODE -eq 0 -and $byName -match 'FastVideo/FastVideo-FastH3-Comfy' -and $byName -match '0922785978dc9bfe') '纯文件名定位到仓库与 sha256' ("退出码 " + $LASTEXITCODE)
+
 Write-Host '=== 6) 不存在的文件应报错退出 ==='
 $bad = & $Exe Qwen/Qwen2.5-0.5B-Instruct/definitely-not-here.bin --config $cfg --no-ui --yes 2>&1 | Out-String
 Chk ($LASTEXITCODE -ne 0) '退出码非 0' ("退出码 " + $LASTEXITCODE)

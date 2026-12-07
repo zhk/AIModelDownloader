@@ -177,6 +177,43 @@ std::string searchUrlFor(const Site& s, const std::string& q) {
   return fillTpl(s.searchTpl, "", "", "", q, 0);
 }
 
+// 部分 ComfyUI 重打包仓库的仓库名与权重文件名对不上，HF 的 api/models?search=
+// 只匹配仓库名，纯文件名搜不到（例如 FastH3 的 int8_convrot 权重）。
+// 这里按文件名前缀列出少量候选仓库，命中后优先查它们的文件列表；没命中时
+// 仍走原来的搜索 API 兜底，避免影响其它模型。
+struct KnownRepoRule {
+  const char* prefix;      // 文件名前缀（小写）
+  const char* repos[4];    // 候选仓库，按优先级
+  int count;
+};
+
+const KnownRepoRule kKnownRepoRules[] = {
+    {"fastvideo_fasth3_8step_v2_pruned_",
+     {"FastVideo/FastVideo-FastH3-Comfy", "Comfy-Org/FastVideo-FastH3"}, 2},
+    {"fasth3_omniref_8step_pruned_", {"FastVideo/FastH3-Omni-Comfy"}, 1},
+    {"fastvideo_fasth3_trim_8step_", {"FastVideo/FastVideo-FastH3-Trim-Comfy"}, 1},
+};
+
+// 文件列表 API 都不可用时，按 ComfyUI 常见目录猜直链路径（探测会过滤掉 404）
+const char* kKnownDirs[] = {"diffusion_models/", "text_encoders/", "vae/"};
+
+void pushUniqueRepo(std::vector<std::string>& out, const std::string& id) {
+  if (id.empty()) return;
+  for (auto& x : out)
+    if (u::iequals(x, id)) return;
+  out.push_back(id);
+}
+
+std::vector<std::string> knownReposForFile(const std::string& fileName) {
+  std::vector<std::string> out;
+  std::string low = u::lower(fileName);
+  for (const auto& rule : kKnownRepoRules) {
+    if (!u::startsWith(low, rule.prefix)) continue;
+    for (int i = 0; i < rule.count; ++i) pushUniqueRepo(out, rule.repos[i]);
+  }
+  return out;
+}
+
 }  // namespace
 
 std::vector<Site> SiteRegistry::builtin() {
@@ -582,49 +619,68 @@ std::vector<Resolved> Resolver::resolve(const std::string& specIn, const std::at
   // 3) 需要文件列表：目录下载 / 通配符 / 纯文件名
   bool wildcard = filePart.find('*') != std::string::npos || filePart.find('?') != std::string::npos;
   if (repoPart.empty()) {
-    // 只给了文件名：按文件名搜索仓库
+    // 只给了文件名：先查已知仓库规则（重打包仓库名与文件名不一致），再搜仓库兜底
+    std::vector<std::string> repos = knownReposForFile(filePart);
+    Resolved chosen;  // 找到文件但所有站点都探测失败时，保留错误信息
+
+    auto tryRepos = [&](const std::vector<std::string>& candidates, bool allowGuess) -> bool {
+      for (auto& rid : candidates) {
+        std::string e;
+        std::vector<FileEntry> files = listRepo(rid, "", cancel, nullptr, &e);
+        for (auto& f : files) {
+          if (!u::iequals(u::baseName(f.path), filePart) && !u::wildcardMatch(filePart, f.path)) continue;
+          Resolved r = probeSources(spec, rid, rev, f.path, f.sha256, f.size, cancel, notes);
+          if (r.ok()) {
+            if (notes) notes->push_back("文件名定位: " + rid + "/" + f.path);
+            out.push_back(std::move(r));
+            return true;
+          }
+          if (chosen.error.empty()) chosen = std::move(r);
+        }
+        // 列表 API 全挂了才猜路径；探测本身会过滤 404，不会误判
+        if (allowGuess && files.empty()) {
+          for (const char* dir : kKnownDirs) {
+            std::string guess = std::string(dir) + filePart;
+            Resolved r = probeSources(spec, rid, rev, guess, "", -1, cancel, notes);
+            if (r.ok()) {
+              if (notes) notes->push_back("文件名定位(路径探测): " + rid + "/" + guess);
+              out.push_back(std::move(r));
+              return true;
+            }
+            if (chosen.error.empty()) chosen = std::move(r);
+          }
+        }
+      }
+      return false;
+    };
+
+    if (!repos.empty() && tryRepos(repos, true)) return out;
+
+    // 原有兜底：按文件名（去扩展名）搜索仓库名
     {
       std::string stem = filePart;
       size_t dot = stem.rfind('.');
       if (dot != std::string::npos) stem = stem.substr(0, dot);
-      std::vector<std::string> repos;
       for (const Site* s : reg_.active()) {
         std::string e;
         std::vector<std::string> f = searchSiteRepos(*s, stem, st_.token, cancel, &e);
-        for (auto& id : f)
-          if (std::find(repos.begin(), repos.end(), id) == repos.end()) repos.push_back(id);
+        for (auto& id : f) pushUniqueRepo(repos, id);
         if (!f.empty()) break;
       }
-      if (repos.empty()) {
-        Resolved r;
-        r.spec = spec;
-        r.path = filePart;
-        r.error = "无法根据文件名找到仓库，请使用 org/仓库/文件名";
-        out.push_back(r);
-        return out;
-      }
-      bool found = false;
-      for (auto& rid : repos) {
-        std::string e;
-        std::vector<FileEntry> files = listRepo(rid, "", cancel, nullptr, &e);
-        for (auto& f : files) {
-          if (u::iequals(u::baseName(f.path), filePart) || u::wildcardMatch(filePart, f.path)) {
-            out.push_back(probeSources(spec, rid, rev, f.path, f.sha256, f.size, cancel, notes));
-            found = true;
-            break;
-          }
-        }
-        if (found) break;
-      }
-      if (!found) {
-        Resolved r;
-        r.spec = spec;
-        r.path = filePart;
-        r.error = "在搜索到的仓库中未找到该文件";
-        out.push_back(r);
-      }
+    }
+    if (!repos.empty() && tryRepos(repos, false)) return out;
+
+    if (!chosen.error.empty()) {
+      out.push_back(chosen);
       return out;
     }
+    Resolved r;
+    r.spec = spec;
+    r.path = filePart;
+    r.error = repos.empty() ? "无法根据文件名找到仓库，请使用 org/仓库/文件名"
+                            : "在搜索到的仓库中未找到该文件";
+    out.push_back(r);
+    return out;
   }
 
   if (wildcard || filePart == "*") {

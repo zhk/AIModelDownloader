@@ -75,6 +75,8 @@ enum {
   IDC_OPT_TREE,
   IDC_OPT_FORCE,
   IDC_SITE_BASE = 1300,  // + 站点序号
+  IDC_STOP_FILE = 1400,  // 文件列表：停止选中文件（保留断点）
+  IDC_CANCEL_FILE,       // 文件列表：取消选中文件（删除断点）
 };
 
 enum {
@@ -98,6 +100,7 @@ struct App {
   HWND hSpecs = nullptr, hOut = nullptr, hBrowse = nullptr, hOpenOut = nullptr, hRecent = nullptr;
   HWND hThreads = nullptr, hChunk = nullptr, hMaxTime = nullptr, hFilter = nullptr, hToken = nullptr;
   HWND hStart = nullptr, hStop = nullptr, hClear = nullptr, hSave = nullptr, hLoad = nullptr;
+  HWND hStopFile = nullptr, hCancelFile = nullptr;
   HWND hBar = nullptr, hStatus = nullptr;
   HWND hFiles = nullptr, hChunks = nullptr, hLog = nullptr;
   HWND hLblModels = nullptr, hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
@@ -389,6 +392,7 @@ static void pumpLog() {
 
 static const wchar_t* fileStatusText(const SnapFile& sf) {
   if (sf.skipped) return L"跳过";
+  if (sf.canceled) return sf.discarded ? L"已取消" : L"已停止";
   if (sf.failed) return L"失败";
   if (sf.complete) return sf.shaOk ? L"完成+校验" : L"完成";
   if (sf.hashing) return L"校验中";
@@ -441,6 +445,13 @@ static void syncFiles() {
     SetWindowTextW(g.hLblFiles,
                    (L"文件列表：共 " + std::to_wstring(n) + L" 个文件（双击一行可在资源管理器中定位）").c_str());
   }
+  bool canAct = g.running && g.selFile >= 0 && (size_t)g.selFile < n;
+  if (canAct) {
+    SnapFile sf = g.engine->snapshot((size_t)g.selFile, 0);
+    canAct = !sf.skipped && !sf.complete && !sf.failed && !sf.canceled;
+  }
+  EnableWindow(g.hStopFile, canAct ? TRUE : FALSE);
+  EnableWindow(g.hCancelFile, canAct ? TRUE : FALSE);
 }
 
 static void syncChunks() {
@@ -641,6 +652,18 @@ static void stopRun() {
   lg::warn("正在停止…（已完成的分块会保存，可继续）");
 }
 
+// 只操作文件列表中选中的那一项；停止保留断点，取消删除断点
+static void stopSelectedFile(bool discard) {
+  if (!g.running || !g.engine || g.selFile < 0) return;
+  size_t idx = (size_t)g.selFile;
+  if (idx >= g.engine->fileCount()) return;
+  SnapFile sf = g.engine->snapshot(idx, 0);
+  if (!g.engine->requestStopFile(idx, discard)) return;
+  lg::warn(std::string(discard ? "取消: " : "停止: ") + sf.name);
+  syncFiles();
+  syncChunks();
+}
+
 static void onDone(int rc) {
   g.running = false;
   g.lastRc = rc;
@@ -650,8 +673,12 @@ static void onDone(int rc) {
   pumpLog();
   if (rc == 0)
     lg::info("全部完成");
-  else if (rc == 130)
-    lg::warn("已停止，再次点击“开始下载”可从断点继续");
+  else if (rc == 130) {
+    if (g.engine && g.engine->hasDiscardedFiles())
+      lg::warn("已取消选中项，断点已删除");
+    else
+      lg::warn("已停止，再次点击“开始下载”可从断点继续");
+  }
   else
     lg::error("结束，存在失败项 (代码 " + std::to_string(rc) + ")");
   if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
@@ -924,13 +951,18 @@ static void layout(HWND h, int cw, int ch) {
 
   // 三个列表
   int lblH = Sc(17), gap = Sc(6);
-  int avail = ch - y - Sc(8) - 3 * (lblH + gap) - gap;
+  int fileRowH = btnH > lblH ? btnH : lblH;  // 文件列表标题行放“停止选中/取消选中”
+  int avail = ch - y - Sc(8) - (fileRowH + lblH * 2) - 3 * gap;
   int fh = (int)(avail * 0.44f), cph = (int)(avail * 0.24f), lh = avail - fh - cph;
   if (fh < Sc(80)) fh = Sc(80);
   if (cph < Sc(60)) cph = Sc(60);
   if (lh < Sc(60)) lh = Sc(60);
-  MoveWindow(g.hLblFiles, x, y, Sc(420), lblH, TRUE);
-  y += lblH + gap;
+  MoveWindow(g.hLblFiles, x, y, Sc(300), fileRowH, TRUE);
+  int fileBtnW = Sc(84);
+  int fx = cw - x - fileBtnW * 2 - m;
+  MoveWindow(g.hStopFile, fx, y, fileBtnW, fileRowH, TRUE);
+  MoveWindow(g.hCancelFile, fx + fileBtnW + m, y, fileBtnW, fileRowH, TRUE);
+  y += fileRowH + gap;
   MoveWindow(g.hFiles, x, y, cw - 2 * x, fh, TRUE);
   y += fh + gap;
   MoveWindow(g.hLblChunks, x, y, Sc(420), lblH, TRUE);
@@ -950,8 +982,7 @@ static void onCreate(HWND h) {
   g.mono = monoFont();
   updateDpiScale();
 
-  mkStatic(h, &g.hLblModels, IDC_LBL_MODELS,
-           L"模型 / 仓库（一行一个）：org/仓库/文件 · org/仓库 · org/仓库/*.gguf · 直接 URL");
+  mkStatic(h, &g.hLblModels, IDC_LBL_MODELS, L"大模型名字（一行一个）");
   g.hSpecs = mkEdit(h, IDC_SPECS, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
   SendMessageW(g.hSpecs, EM_SETLIMITTEXT, (WPARAM)200000, 0);  // 默认只有 30000 字
   SendMessageW(g.hSpecs, WM_SETFONT, (WPARAM)g.mono, TRUE);
@@ -994,6 +1025,10 @@ static void onCreate(HWND h) {
   SendMessageW(g.hStatus, WM_SETFONT, (WPARAM)g.font, TRUE);
 
   mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"文件列表（双击一行可在资源管理器中定位）");
+  g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止选中", false);
+  g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消选中", false);
+  EnableWindow(g.hStopFile, FALSE);
+  EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
   addCol(g.hFiles, 0, L"状态", 84);
   addCol(g.hFiles, 1, L"文件", 270);
@@ -1134,6 +1169,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_STOP:
         case IDM_STOP:
           stopRun();
+          break;
+        case IDC_STOP_FILE:
+          stopSelectedFile(false);
+          break;
+        case IDC_CANCEL_FILE:
+          stopSelectedFile(true);
           break;
         case IDC_CLEAR:
           clearList();
