@@ -97,13 +97,17 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+；
   设置窗 1005~1009、1013/1014、1200~1203、1300+、1450/1451；菜单 2001~；1470 已停用但编号保留）。
   新增控件请**追加到枚举末尾**，不要插队，否则测试脚本的映射全部错位。
-- **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 按分块号 `stable_sort` 固定行顺序，
-  行数不变时用 `setCell()` 只写文本变了的单元格；列表显示/隐藏只在切换文件时做一次（`g.shownChunk`）。
-  左列表同理用 `g.fileCache`。
+- **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 用 `chunkRowOrder()` 排序 **下载中 → 等待 → 失败 → 完成**
+  （同状态内按分块号 `stable_sort`，行不会每帧乱跳），行数不变时用 `setCell()` 只写文本变了的单元格，
+  并把一帧内的写入包在 `WM_SETREDRAW FALSE/TRUE` + 一次 `RedrawWindow` 里（状态变化会让整列重排，
+  一格一格刷会跳）；列表显示/隐藏只在切换文件时做一次（`g.shownChunk`）。左列表同理用 `g.fileCache`。
 - **进度显示**：总进度用 `msctls_progress32`（`IDC_BAR`）；每个文件的进度画在左侧列表的“进度”列里
   （`onFileListDraw()` 处理 `NM_CUSTOMDRAW`：只画一条铺满单元格的彩色条、不写百分比数字，比例与颜色取自
   `g.fileFrac` / `g.fileKind`，只在数值变化时 `InvalidateRect` 那一格）。不要再为每个文件建进度条控件，
   也不要在状态栏/列表里用 `█░` 拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
+  自绘格注意两点：选中行**不要**填 `COLOR_HIGHLIGHT`（会在进度条四周留下一圈假边框，用淡蓝 `#D8ECFA`）；
+  `CDDS_ITEMPOSTPAINT` 要自己补画该格并返回 `CDRF_SKIPDEFAULT`，`selectFile()` 只设 `LVIS_SELECTED`
+  不设 `LVIS_FOCUSED`，否则 ListView 画的焦点框会套在进度条外面。
 - `setRunningUi()`：下载中 `IDC_STOP` 必须 `EnableWindow(TRUE)`（曾被连带禁用导致停不下来）；
   下载中禁用的是 `IDC_START` / 输入框 / 目录框 / `浏览…` / `最近…` / `清除列表`。
 - 设置窗口不能用 `CW_USEDEFAULT` 定位（会跑到显示器左上角），打开前调 `placeSettingsWindow()` 居中到主窗口。
@@ -113,6 +117,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   右侧 `SysTabControl32` 每个文件一页，页内一个
   `SysListView32` 显示该文件的分块；`rebuildTabs()` 在文件数变化时重建，`selectFile()` 双向同步左侧行与 Tab。
   Tab 上方那行（`hLblChunks`）只在失败/跳过时显示原因，不重复文件名与进度。
+- 主窗口初始尺寸 `Sc(1025) x Sc(740)`，`WM_GETMINMAXINFO` 里最小宽 `Sc(720)`；
+  布局全部按客户区实时计算，改宽不需要动别处。列宽只有两处会自适应：左列表 `文件` 列（`layout()`）
+  和分块列表 `错误` 列（`layoutChunkPanes()`）用 `LVM_SETCOLUMNWIDTH` 吸收剩余宽度，其余列固定。
 - 文件列表标题行右侧的 `停止选中`/`取消选中` 调 `Engine::requestStopFile(idx, discard)`：停止保留 `.part/.state`，
   取消删除断点；只能影响选中的那一个文件，`saveStateAll()` 会跳过已取消删除的文件。
 - 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。
@@ -126,6 +133,7 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 - **退出码**：`0` 全部完成；`1` 存在失败项/无有效输入；`130` 被取消（可续传）。GUI 的退出码 = 引擎结果码。
 - **断点文件**：下载目录下 `<文件名>.part` + `<文件名>.state`（JSON，记录每块状态）。删掉即从零重下。
+  `.state` 里记了 `chunk` 大小，`Settings::chunkMB` **默认 64**（旧版 16），改分块大小后旧 `.state` 会被忽略并从头下载。
 - **日志**：下载目录下的 `download.log`，与界面日志同源。
 - **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 只在目录/模型变化、开始下载、关窗时自动写回，
   参数/站点/选项在设置窗口点 `确定` 或 `保存设置` 时写回（`--config` 指定过就写那个文件，否则写 exe 同目录）。

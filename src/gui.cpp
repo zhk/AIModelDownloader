@@ -431,12 +431,24 @@ static void setRow(HWND list, int row, int col, const std::wstring& text) {
   ListView_SetItemText(list, row, col, (LPWSTR)text.c_str());
 }
 
-static void setCell(HWND list, int row, int col, const std::wstring& text, std::vector<std::wstring>& cache) {
+// 返回 true = 这一格真的写了（用于统计一帧里改动多少，决定要不要整体重绘）
+static bool setCell(HWND list, int row, int col, const std::wstring& text, std::vector<std::wstring>& cache) {
   size_t k = (size_t)row * (size_t)kChunkCols + (size_t)col;
   if (k >= cache.size()) cache.resize(k + 1);
-  if (cache[k] == text) return;
+  if (cache[k] == text) return false;
   cache[k] = text;
   ListView_SetItemText(list, row, col, (LPWSTR)text.c_str());
+  return true;
+}
+
+// 分块行的显示顺序：下载中最前 → 等待居中 → 失败 → 完成放最后面
+static int chunkRowOrder(int state) {
+  switch (state) {
+    case 1: return 0;  // 下载中
+    case 0: return 1;  // 等待
+    case 3: return 2;  // 失败
+    default: return 3; // 完成
+  }
 }
 
 // 左侧文件列表的列号（列宽在 onCreate 里设置）
@@ -543,7 +555,13 @@ static void layoutChunkPanes() {
   TabCtrl_AdjustRect(g.hTabs, FALSE, &rc);
   MapWindowPoints(g.hTabs, g.hMain, (POINT*)&rc, 2);
   int w = rc.right - rc.left, h = rc.bottom - rc.top;
-  for (HWND lv : g.chunkLists) MoveWindow(lv, rc.left, rc.top, w, h, TRUE);
+  // “错误”列吸收右栏多余宽度（其余列固定），窗口加宽时错误原因不用被截断
+  int errW = w - Sc(48 + 60 + 62 + 80 + 80 + 90) - Sc(20);  // 20 留给竖直滚动条
+  if (errW < Sc(80)) errW = Sc(80);
+  for (HWND lv : g.chunkLists) {
+    MoveWindow(lv, rc.left, rc.top, w, h, TRUE);
+    SendMessageW(lv, LVM_SETCOLUMNWIDTH, 6, (LPARAM)errW);
+  }
 }
 
 // 文件数变化时重建 Tab：每个文件一个分页和一个分块列表
@@ -597,9 +615,12 @@ static void syncChunks() {
   HWND list = g.chunkLists[(size_t)want];
   std::vector<std::wstring>& cache = g.chunkCache[(size_t)want];
   SnapFile sf = g.engine->snapshot((size_t)g.selFile, 100000);
-  // 引擎把“进行中”的分块排在前面，行号会乱跳；这里按分块号固定顺序，行才稳定
-  std::stable_sort(sf.chunks.begin(), sf.chunks.end(),
-                   [](const SnapChunk& a, const SnapChunk& b) { return a.index < b.index; });
+  // 排序：下载中 → 等待 → 失败 → 完成（同状态内按分块号，行才稳定，不会每帧乱跳）
+  std::stable_sort(sf.chunks.begin(), sf.chunks.end(), [](const SnapChunk& a, const SnapChunk& b) {
+    int ka = chunkRowOrder(a.state), kb = chunkRowOrder(b.state);
+    if (ka != kb) return ka < kb;
+    return a.index < b.index;
+  });
 
   int rows = (int)sf.chunks.size();
   int have = ListView_GetItemCount(list);
@@ -617,20 +638,25 @@ static void syncChunks() {
     SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
   }
+  // 状态变化会让整列重排，一次改很多格：关掉重绘批量写完再整体刷一次，避免一格一格跳
+  int changed = 0;
+  SendMessageW(list, WM_SETREDRAW, FALSE, 0);
   for (int r = 0; r < rows; ++r) {
     const SnapChunk& c = sf.chunks[(size_t)r];
     wchar_t idx[24];
     swprintf(idx, 24, L"#%02d", c.index + 1);
     const wchar_t* stt = c.state == 2 ? L"完成" : (c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待"));
     double f = c.size > 0 ? (double)c.done / (double)c.size : 0.0;
-    setCell(list, r, 0, idx, cache);
-    setCell(list, r, 1, stt, cache);
-    setCell(list, r, 2, pctText(f), cache);
-    setCell(list, r, 3, F(u::fmtBytes((double)c.done)), cache);
-    setCell(list, r, 4, F(u::fmtBytes((double)c.size)), cache);
-    setCell(list, r, 5, F(c.site), cache);
-    setCell(list, r, 6, F(c.err), cache);
+    changed += setCell(list, r, 0, idx, cache) ? 1 : 0;
+    changed += setCell(list, r, 1, stt, cache) ? 1 : 0;
+    changed += setCell(list, r, 2, pctText(f), cache) ? 1 : 0;
+    changed += setCell(list, r, 3, F(u::fmtBytes((double)c.done)), cache) ? 1 : 0;
+    changed += setCell(list, r, 4, F(u::fmtBytes((double)c.size)), cache) ? 1 : 0;
+    changed += setCell(list, r, 5, F(c.site), cache) ? 1 : 0;
+    changed += setCell(list, r, 6, F(c.err), cache) ? 1 : 0;
   }
+  SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+  if (changed) RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
   if (g.hLblChunks) {
     // 名字/进度都归左侧列表，这一行只在失败或跳过时给出原因
     std::wstring lbl;
@@ -1278,6 +1304,10 @@ static void layout(HWND h, int cw, int ch) {
 
   int fileBtnW = Sc(84);
   int fx = x + leftW - fileBtnW * 2 - m;
+  // “文件”列吸收左栏多余宽度（其余列固定），窗口加宽时文件名不用被截断
+  int nameW = leftW - Sc(58 + 88 + 78 + 60) - Sc(20);  // 20 留给竖直滚动条
+  if (nameW < Sc(100)) nameW = Sc(100);
+  SendMessageW(g.hFiles, LVM_SETCOLUMNWIDTH, (WPARAM)kColName, (LPARAM)nameW);
   MoveWindow(g.hLblFiles, x, y, fx - x - m, fileRowH, TRUE);
   MoveWindow(g.hStopFile, fx, y, fileBtnW, fileRowH, TRUE);
   MoveWindow(g.hCancelFile, fx + fileBtnW + m, y, fileBtnW, fileRowH, TRUE);
@@ -1389,7 +1419,7 @@ static void onCreate(HWND h) {
   g.hFiles = mkList(h, IDC_FILES, g.mono);
   addCol(g.hFiles, kColName, L"文件", 146);
   addCol(g.hFiles, kColStatus, L"状态", 58);
-  addCol(g.hFiles, kColPct, L"进度", 88);  // 自绘：上百分比 + 下彩色进度条
+  addCol(g.hFiles, kColPct, L"进度", 88);  // 自绘：一条铺满单元格的彩色进度条（见 onFileListDraw）
   addCol(g.hFiles, kColSpeed, L"速度", 78);
   addCol(g.hFiles, kColChunks, L"分块", 60);
 
@@ -1746,7 +1776,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
   }
 
   HWND h = CreateWindowExW(0, wc.lpszClassName, L"AI 模型多站点分块下载器",
-                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, Sc(1060),
+                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, Sc(1025),
                            Sc(740), nullptr, nullptr, mod, nullptr);
   if (!h) return 1;
   g.hMain = h;

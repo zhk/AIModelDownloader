@@ -2,6 +2,7 @@
 # 用法: .\test-gui.ps1                 完整流程（下载->停止->续传->校验）
 #       .\test-gui.ps1 -InspectOnly    只枚举控件并打印全部子控件
 #       -Shot <png> -SettingsShot <png> -MultiShot <png>  主窗口 / 设置窗口 / 多文件列表截图
+#       -ChunkTailShot <png>  下载中把分块列表滚到末尾再截图（看“完成”的行是否沉底）
 #       -PerFileTest  按文件停止与取消   -MultiTabTest  多文件时左侧行数 = 右侧 Tab 页数
 param(
   [string]$Exe = '',
@@ -9,6 +10,7 @@ param(
   [string]$Shot = '',
   [string]$SettingsShot = '',
   [string]$MultiShot = '',
+  [string]$ChunkTailShot = '',
   [string]$Spec = 'Xenova/bert-base-uncased/onnx/model.onnx',
   [switch]$InspectOnly,
   [switch]$PerFileTest,
@@ -195,7 +197,7 @@ if (Test-Path $cfg) {
 Write-Host "=== 3) 点击“开始下载”，轮询界面状态 ==="
 [W]::Click($hwnd, 1010)
 $shotDone = $false
-for ($i = 0; $i -lt 6; $i++) {  # 12 秒：足够解析+下载中截图，又不至于下载完再点停止
+for ($i = 0; $i -lt 8; $i++) {  # 16 秒：足够解析+下载中截图，又不至于下载完再点停止
   Start-Sleep -Seconds 2
   $rows = [int][W]::Send($byId[1017], $LVM_GETITEMCOUNT, 0, 0)
   $pos = [int][W]::Send($byId[1015], $PBM_GETPOS, 0, 0)
@@ -211,7 +213,21 @@ for ($i = 0; $i -lt 6; $i++) {  # 12 秒：足够解析+下载中截图，又不
     }
   }
   "    下载中: 停止可用=$([W]::IsWindowEnabled($byId[1011])) (期望 True)  开始下载可用=$([W]::IsWindowEnabled($byId[1010])) (期望 False)  分块行=$chunkRows"
-  if ($Shot -ne '' -and -not $shotDone -and $rows -ge 1) { Save-Shot $hwnd $Shot; $shotDone = $true }
+  # 下载若干秒后再截图：这样分块列表里既有“下载中/等待”也有“完成”，能看到行是按状态分组的
+  if ($Shot -ne '' -and -not $shotDone -and $rows -ge 1 -and $chunkRows -ge 1 -and $i -ge 4) {
+    Save-Shot $hwnd $Shot
+    if ($ChunkTailShot -ne '') {  # 滚到列表末尾再截一张：完成的分块应在最后面
+      foreach ($k in (Get-Kids $hwnd)) {
+        if ($k.Id -ge 1420 -and $k.Id -lt 1450) {
+          $c = [int][W]::Send($k.H, $LVM_GETITEMCOUNT, 0, 0)
+          if ($c -ge 1) { [W]::Send($k.H, 0x1013, $c - 1, 1) | Out-Null }  # LVM_ENSUREVISIBLE
+        }
+      }
+      Start-Sleep -Milliseconds 300
+      Save-Shot $hwnd $ChunkTailShot
+    }
+    $shotDone = $true
+  }
 }
 if ($Shot -ne '' -and -not $shotDone) { Save-Shot $hwnd $Shot }
 Write-Host "=== 4) 点击“停止” ==="

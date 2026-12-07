@@ -45,7 +45,7 @@ void usage(const char* argv0) {
       "选项:\n"
       "  -o, --out DIR        下载目录 (默认 settings.ini 的 out_dir)\n"
       "  -t, --threads N      并发线程数 (默认 8)\n"
-      "  -c, --chunk-mb N     分块大小 MB (默认 16)\n"
+      "  -c, --chunk-mb N     分块大小 MB (默认 64)\n"
       "  -s, --sites A,B      站点列表 (默认 hf,hf-mirror,modelscope)\n"
       "  -i, --include GLOBS  目录/通配符下载时的文件过滤，逗号分隔\n"
       "  -r, --repo REPO      指定仓库 (配合 --file)\n"

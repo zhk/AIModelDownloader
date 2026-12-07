@@ -15,7 +15,7 @@ struct Settings {
   std::string includeGlob;  // 目录下载时的文件过滤，如 *.safetensors,*.gguf
 
   int threads = 8;
-  int chunkMB = 16;
+  int chunkMB = 64;  // 默认分块：16MB 时大文件的分块数量太多，界面与状态文件都啰嗦
   int connectTimeoutSec = 15;
   int readTimeoutSec = 45;
   int maxRetries = 6;

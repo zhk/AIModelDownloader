@@ -55,6 +55,11 @@ Chk ($ini -match '(?m)^chunk_mb = 8$') 'chunk_mb = 8'
 Chk ($ini -match '(?m)^sites = hf-mirror$') 'sites = hf-mirror'
 Chk ($ini -match '(?m)^recent_dirs =') '含 recent_dirs 键'
 Chk ($ini -match '(?m)^last_models =') '含 last_models 键'
+Chk ($h -match '\(默认 64\)') '帮助文本里分块默认 64MB'
+$defCfg = Join-Path $Tmp 's-default.ini'
+& $Exe --init --config $defCfg 2>&1 | Out-Null
+$iniDef = if (Test-Path $defCfg) { Get-Content $defCfg -Encoding UTF8 -Raw } else { '' }
+Chk ($iniDef -match '(?m)^chunk_mb = 64$') '内置默认 chunk_mb = 64'
 
 Write-Host '=== 3) 下载两个小文件 + sha256 校验 ==='
 $out = & $Exe Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json Qwen/Qwen2.5-0.5B-Instruct/merges.txt --config $cfg --no-ui --yes 2>&1 | Out-String
