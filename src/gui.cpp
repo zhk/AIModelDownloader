@@ -75,17 +75,27 @@ enum {
   IDC_OPT_VERIFY,
   IDC_OPT_TREE,
   IDC_OPT_FORCE,
+  IDC_OPT_HASHSKIP,  // sha256 台账跳过重复下载
   IDC_SITE_BASE = 1300,  // + 站点序号
   IDC_STOP_FILE = 1400,  // 文件列表：停止选中文件（保留断点）
-  IDC_CANCEL_FILE,       // 文件列表：取消选中文件（删除断点）
+  IDC_CANCEL_FILE,       // 文件列表：取消选中文件（删除断点，需确认）
   IDC_TABS,              // 右侧：每个文件一个 Tab 页
   IDC_CHUNKS_BASE = 1420,  // + 文件序号：每个 Tab 页自己的分块列表
   IDC_SETTINGS_OK = 1450,
   IDC_SETTINGS_CANCEL,
   IDC_BAR_FILE = 1470,  // 已停用（进度改在左侧列表单元格里自绘），保留编号避免已有控件 ID 变动
+  // 添加下载任务对话框 & 主界面按钮（追加在末尾，避免与 1420+i 的分块列表撞号）
+  IDC_ADD_TASK = 1500,  // 主窗口按钮
+  IDC_TASK_LABEL,       // 对话框里的静态提示
+  IDC_TASK_SPECS,
+  IDC_TASK_OK,
+  IDC_TASK_CANCEL,
+  IDC_RESUME,  // “继续”：把已停止/失败的任务重新排队续传
 };
 
 enum {
+  IDM_ADD_TASK = 2012,  // 下载 -> 添加下载任务…
+  IDM_RESUME = 2013,    // 下载 -> 继续已停止/失败的任务
   IDM_OPEN_DIR = 2001,
   IDM_OPEN_OUT,
   IDM_SAVE,
@@ -102,15 +112,35 @@ enum {
 
 static const UINT_PTR kTimerRefresh = 1;
 
+// 一次“添加下载任务”对应一个独立会话：自己的解析结果、引擎、线程与取消标志。
+// 多个会话并发下载，界面跨会话聚合文件列表 / 速度 / 进度。
+struct Session {
+  uint64_t id = 0;
+  Settings st;
+  std::string revOverride;
+  std::vector<std::string> specs;
+  std::unique_ptr<SiteRegistry> reg;
+  std::unique_ptr<Engine> engine;
+  std::thread worker;
+  std::atomic<bool> cancel{false};
+  int resolveFail = 0;
+  int lastRc = 0;
+  bool running = false;
+  bool done = false;
+};
+
 struct App {
   HWND hMain = nullptr;
-  HWND hSpecs = nullptr, hOut = nullptr, hBrowse = nullptr, hOpenOut = nullptr, hRecent = nullptr;
+  HWND hOut = nullptr, hBrowse = nullptr, hOpenOut = nullptr, hRecent = nullptr;
   HWND hThreads = nullptr, hChunk = nullptr, hMaxTime = nullptr, hFilter = nullptr, hToken = nullptr;
-  HWND hStart = nullptr, hStop = nullptr, hClear = nullptr, hSave = nullptr, hLoad = nullptr;
-  HWND hStopFile = nullptr, hCancelFile = nullptr;
-  HWND hBar = nullptr, hStatus = nullptr;
+  HWND hSave = nullptr, hLoad = nullptr;
+  HWND hAddTask = nullptr;
+  HWND hTaskDlg = nullptr, hTaskSpecs = nullptr;
+  HWND hStopFile = nullptr, hCancelFile = nullptr, hResume = nullptr;
+  std::wstring resumeBtnText;  // “继续”按钮上次的文字（带停止个数，避免每帧重设）
   HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
   HWND hSettings = nullptr;
+  std::vector<std::unique_ptr<Session>> sessions;
   std::vector<HWND> chunkLists;  // 与 Tab 页一一对应，每个文件一个分块列表
   std::vector<int> tabFiles;     // Tab 页 -> 文件序号
   // 刷新时只改变化的单元格，避免每次清空重建（否则 Tab 页会闪烁）
@@ -120,16 +150,15 @@ struct App {
   std::vector<float> fileFrac;
   std::vector<int> fileKind;  // 0 等待 1 下载中 2 完成 3 跳过 4 失败 5 停止/取消
   int shownChunk = -1;  // 当前显示的分块列表下标，-1 = 全部隐藏
-  HWND hLblModels = nullptr, hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
+  HWND hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
   HWND hLblMaxTime = nullptr, hLblFilter = nullptr, hLblToken = nullptr;
-  HWND hLblSite = nullptr, hLblFiles = nullptr, hLblChunks = nullptr, hLblLog = nullptr;
-  HWND hOpt[4] = {};
+  HWND hLblSite = nullptr, hLblFiles = nullptr, hLblLog = nullptr;
+  HWND hOpt[5] = {};
   std::vector<HWND> siteChk;
   std::vector<std::string> siteIds;
   HFONT font = nullptr, mono = nullptr;
 
   Settings st;
-  Settings runSt;
   std::string configPath;
   std::string savedOutDir;  // 已经写入 settings.ini 的下载目录（用于判断是否需要自动保存）
   std::string fileToken;    // settings.ini 里的 token（自动保存时保持不变，避免把环境变量写进文件）
@@ -137,17 +166,12 @@ struct App {
   bool autoSaveWarned = false;
   Settings settingsBackup;  // 打开设置窗口时的快照，用于“取消”
   bool syncingSelection = false;
-  std::string revOverride;
-  std::vector<std::string> specs;
-
-  std::unique_ptr<SiteRegistry> reg;
-  std::unique_ptr<Engine> engine;
-  std::thread worker;
-  std::atomic<bool> cancel{false};
-  bool running = false;
+  std::vector<std::string> specs;  // 命令行给出的任务（若有 --autostart，启动后直接添加）
+  std::string revOverride;         // --rev：固定使用某个 revision
+  uint64_t nextSessionId = 1;
+  bool httpReady = false;
   bool autostart = false;
   bool exitWhenDone = false;
-  int resolveFail = 0;
   int lastRc = 0;
 
   unsigned long long logSeq = 0;
@@ -159,13 +183,19 @@ static App g;
 
 // 前向声明（定义在文件后面）
 static void applyCliOverrides();
-static std::vector<std::string> specsFromEdit();
 static void rememberDir(const std::string& dir);
 static void autoSaveSettings();
 static void autoSaveUi();
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 static void closeSettings(bool commit);
 static void layoutSettings(HWND h, int cw, int ch);
+static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+static void openAddTask();
+static size_t totalFileCount();
+static SnapFile snapAt(size_t idx, size_t maxChunks);
+static Session* locateFile(size_t idx, size_t* local);
+static bool anyRunning();
+static void openOutDir(const std::string& selectPath);
 
 // ---------------------------------------------------------------- 小工具
 
@@ -202,10 +232,12 @@ static std::wstring pctText(double f) {
   return W(b);
 }
 
-static std::wstring pctShortText(double f) {
-  char b[24];
-  snprintf(b, sizeof(b), "%.1f%%", f * 100.0);
-  return W(b);
+// 剩余时间估计：按该文件自己的速度算（没速度/已完成显示 --）
+static std::wstring etaText(const SnapFile& sf) {
+  if (sf.complete || sf.skipped || sf.canceled || sf.failed) return L"--";
+  if (sf.speed > 1.0 && sf.size > sf.done)
+    return F(u::fmtDuration((double)(sf.size - sf.done) / sf.speed));
+  return L"--";
 }
 
 static HFONT guiFont() {
@@ -343,6 +375,7 @@ static void applySettingsToControls() {
   optSet(IDC_OPT_VERIFY, g.st.verifySha256);
   optSet(IDC_OPT_TREE, g.st.treeLayout);
   optSet(IDC_OPT_FORCE, g.st.force);
+  optSet(IDC_OPT_HASHSKIP, g.st.hashSkip);
   buildSiteChecks();
   if (g.hSettings) {
     RECT rc{};
@@ -363,11 +396,12 @@ static void readControlsToSettings() {
   g.st.verifySha256 = optGet(IDC_OPT_VERIFY);
   g.st.treeLayout = optGet(IDC_OPT_TREE);
   g.st.force = optGet(IDC_OPT_FORCE);
+  g.st.hashSkip = optGet(IDC_OPT_HASHSKIP);
   if (g.st.threads < 1) g.st.threads = 1;
   if (g.st.threads > 64) g.st.threads = 64;
   if (g.st.chunkMB < 1) g.st.chunkMB = 1;
   if (g.st.maxTimeSec < 0) g.st.maxTimeSec = 0;
-  if (g.st.outDir.empty()) g.st.outDir = "models";
+  if (g.st.outDir.empty()) g.st.outDir = defaultDownloadDir();
   if (!u::pathIsAbsolute(g.st.outDir)) g.st.outDir = u::makeAbsolute(g.st.outDir);
   if (g.st.token.empty()) {
     wchar_t buf[4096];
@@ -388,6 +422,57 @@ static void loadConfig(const std::string& path) {
     lg::warn("未能读取配置文件: " + path);
   }
   applySettingsToControls();
+}
+
+// ---------------------------------------------------------------- 多会话聚合
+
+// 全局文件序号 -> 所属会话与会话内序号
+static Session* locateFile(size_t idx, size_t* local) {
+  for (auto& sp : g.sessions) {
+    if (!sp->engine) continue;
+    size_t n = sp->engine->fileCount();
+    if (idx < n) {
+      if (local) *local = idx;
+      return sp.get();
+    }
+    idx -= n;
+  }
+  return nullptr;
+}
+
+static size_t totalFileCount() {
+  size_t n = 0;
+  for (auto& s : g.sessions)
+    if (s->engine) n += s->engine->fileCount();
+  return n;
+}
+
+static SnapFile snapAt(size_t idx, size_t maxChunks) {
+  size_t local = 0;
+  Session* s = locateFile(idx, &local);
+  return s ? s->engine->snapshot(local, maxChunks) : SnapFile();
+}
+
+static bool anyRunning() {
+  for (auto& s : g.sessions)
+    if (s->running) return true;
+  return false;
+}
+
+// 跑完了但没全部成功：停止过（断点还在）或有失败项。这种会话点“继续”就能接着传
+static bool sessionNeedsResume(const Session* s) {
+  if (!s || s->running || !s->engine || !s->engine->idle()) return false;
+  if (s->engine->stoppedFiles() > 0) return true;
+  if (s->engine->cancelled()) return true;
+  return s->lastRc == 1;
+}
+
+// 处于“已停止”状态（保留断点、可以继续）的文件数
+static int stoppedFileCount() {
+  int n = 0;
+  for (auto& sp : g.sessions)
+    if (sp->engine) n += sp->engine->stoppedFiles();
+  return n;
 }
 
 // ---------------------------------------------------------------- 界面刷新
@@ -424,7 +509,7 @@ static const wchar_t* fileStatusText(const SnapFile& sf) {
 }
 
 // 列表刷新时只写“变了的单元格”：每 250ms 全量重写会让 Tab 页里的分块列表闪烁
-static const int kFileCols = 5;
+static const int kFileCols = 6;
 static const int kChunkCols = 7;
 
 static void setRow(HWND list, int row, int col, const std::wstring& text) {
@@ -452,7 +537,7 @@ static int chunkRowOrder(int state) {
 }
 
 // 左侧文件列表的列号（列宽在 onCreate 里设置）
-enum FileCol { kColName = 0, kColStatus = 1, kColPct = 2, kColSpeed = 3, kColChunks = 4 };
+enum FileCol { kColName = 0, kColStatus = 1, kColPct = 2, kColSpeed = 3, kColEta = 4, kColChunks = 5 };
 
 static COLORREF fileBarColor(int kind) {
   switch (kind) {
@@ -556,7 +641,7 @@ static void layoutChunkPanes() {
   MapWindowPoints(g.hTabs, g.hMain, (POINT*)&rc, 2);
   int w = rc.right - rc.left, h = rc.bottom - rc.top;
   // “错误”列吸收右栏多余宽度（其余列固定），窗口加宽时错误原因不用被截断
-  int errW = w - Sc(48 + 60 + 62 + 80 + 80 + 90) - Sc(20);  // 20 留给竖直滚动条
+  int errW = w - Sc(44 + 52 + 56 + 70 + 70 + 104) - Sc(20);  // 20 留给竖直滚动条
   if (errW < Sc(80)) errW = Sc(80);
   for (HWND lv : g.chunkLists) {
     MoveWindow(lv, rc.left, rc.top, w, h, TRUE);
@@ -566,7 +651,7 @@ static void layoutChunkPanes() {
 
 // 文件数变化时重建 Tab：每个文件一个分页和一个分块列表
 static void rebuildTabs() {
-  int n = g.engine ? (int)g.engine->fileCount() : 0;
+  int n = (int)totalFileCount();
   if (n == (int)g.tabFiles.size() && n == TabCtrl_GetItemCount(g.hTabs)) return;
   for (HWND lv : g.chunkLists) DestroyWindow(lv);
   g.chunkLists.clear();
@@ -577,17 +662,17 @@ static void rebuildTabs() {
   TCITEMW ti{};
   ti.mask = TCIF_TEXT | TCIF_PARAM;
   for (int i = 0; i < n; ++i) {
-    std::wstring label = tabLabel(g.engine->snapshot((size_t)i, 0).name);
+    std::wstring label = tabLabel(snapAt((size_t)i, 0).name);
     ti.pszText = const_cast<LPWSTR>(label.c_str());
     ti.lParam = (LPARAM)i;
     TabCtrl_InsertItem(g.hTabs, i, &ti);
     HWND lv = mkList(g.hMain, IDC_CHUNKS_BASE + i, g.mono);
-    addCol(lv, 0, L"分块", 48);
-    addCol(lv, 1, L"状态", 60);
-    addCol(lv, 2, L"进度", 62);
-    addCol(lv, 3, L"已下载", 80);
-    addCol(lv, 4, L"大小", 80);
-    addCol(lv, 5, L"站点", 90);
+    addCol(lv, 0, L"分块", 44);
+    addCol(lv, 1, L"状态", 52);
+    addCol(lv, 2, L"进度", 56);
+    addCol(lv, 3, L"已下载", 70);
+    addCol(lv, 4, L"大小", 70);
+    addCol(lv, 5, L"站点", 104);
     addCol(lv, 6, L"错误", 160);
     ShowWindow(lv, SW_HIDE);  // 只显示当前文件那一页，避免多个列表叠在一起
     g.chunkLists.push_back(lv);
@@ -599,7 +684,7 @@ static void rebuildTabs() {
 
 static void syncChunks() {
   int want = -1;
-  if (g.selFile >= 0 && g.engine && (size_t)g.selFile < g.engine->fileCount()) want = findTabForFile(g.selFile);
+  if (g.selFile >= 0 && (size_t)g.selFile < totalFileCount()) want = findTabForFile(g.selFile);
   if (want >= (int)g.chunkLists.size()) want = -1;
   if (g.chunkCache.size() < g.chunkLists.size()) g.chunkCache.resize(g.chunkLists.size());
   if (want != g.shownChunk) {  // 只在切换文件时显示/隐藏；每帧都 ShowWindow 会闪烁
@@ -608,21 +693,23 @@ static void syncChunks() {
     if (want >= 0) ShowWindow(g.chunkLists[(size_t)want], SW_SHOW);
     g.shownChunk = want;
   }
-  if (want < 0) {
-    if (g.hLblChunks) SetWindowTextW(g.hLblChunks, L"");
-    return;
-  }
+  if (want < 0) return;
   HWND list = g.chunkLists[(size_t)want];
   std::vector<std::wstring>& cache = g.chunkCache[(size_t)want];
-  SnapFile sf = g.engine->snapshot((size_t)g.selFile, 100000);
-  // 排序：下载中 → 等待 → 失败 → 完成（同状态内按分块号，行才稳定，不会每帧乱跳）
-  std::stable_sort(sf.chunks.begin(), sf.chunks.end(), [](const SnapChunk& a, const SnapChunk& b) {
-    int ka = chunkRowOrder(a.state), kb = chunkRowOrder(b.state);
+  SnapFile sf = snapAt((size_t)g.selFile, 100000);
+  // 右侧只显示未完成的分块（下载中 / 等待 / 失败），完成的分块直接从列表消失
+  std::vector<const SnapChunk*> visible;
+  visible.reserve(sf.chunks.size());
+  for (auto& c : sf.chunks)
+    if (c.state != 2) visible.push_back(&c);
+  // 排序：下载中 → 等待 → 失败（同状态内按分块号，行才稳定，不会每帧乱跳）
+  std::stable_sort(visible.begin(), visible.end(), [](const SnapChunk* a, const SnapChunk* b) {
+    int ka = chunkRowOrder(a->state), kb = chunkRowOrder(b->state);
     if (ka != kb) return ka < kb;
-    return a.index < b.index;
+    return a->index < b->index;
   });
 
-  int rows = (int)sf.chunks.size();
+  int rows = (int)visible.size();
   int have = ListView_GetItemCount(list);
   if (have != rows) {  // 只有行数变化时才增删行，其余情况原地改文本
     SendMessageW(list, WM_SETREDRAW, FALSE, 0);
@@ -642,10 +729,10 @@ static void syncChunks() {
   int changed = 0;
   SendMessageW(list, WM_SETREDRAW, FALSE, 0);
   for (int r = 0; r < rows; ++r) {
-    const SnapChunk& c = sf.chunks[(size_t)r];
+    const SnapChunk& c = *visible[(size_t)r];
     wchar_t idx[24];
     swprintf(idx, 24, L"#%02d", c.index + 1);
-    const wchar_t* stt = c.state == 2 ? L"完成" : (c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待"));
+    const wchar_t* stt = c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待");
     double f = c.size > 0 ? (double)c.done / (double)c.size : 0.0;
     changed += setCell(list, r, 0, idx, cache) ? 1 : 0;
     changed += setCell(list, r, 1, stt, cache) ? 1 : 0;
@@ -657,11 +744,30 @@ static void syncChunks() {
   }
   SendMessageW(list, WM_SETREDRAW, TRUE, 0);
   if (changed) RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-  if (g.hLblChunks) {
-    // 名字/进度都归左侧列表，这一行只在失败或跳过时给出原因
-    std::wstring lbl;
-    if (!sf.error.empty() || !sf.skipReason.empty()) lbl = F(sf.skipped ? sf.skipReason : sf.error);
-    SetWindowTextW(g.hLblChunks, lbl.c_str());
+}
+
+// 停止/取消按钮：默认灰显，选中一个仍可操作的文件后才变亮
+// 停止只对“还在跑”的文件有意义；已停止/失败的文件仍然可以“取消”（删掉断点重来）
+static void updateFileButtons() {
+  BOOL canStop = FALSE, canCancel = FALSE;
+  if (g.selFile >= 0 && (size_t)g.selFile < totalFileCount()) {
+    SnapFile sf = snapAt((size_t)g.selFile, 0);
+    if (!sf.skipped && !sf.complete && !sf.discarded) {
+      canCancel = TRUE;
+      if (!sf.canceled && !sf.failed) canStop = TRUE;
+    }
+  }
+  if (g.hStopFile) EnableWindow(g.hStopFile, canStop);
+  if (g.hCancelFile) EnableWindow(g.hCancelFile, canCancel);
+  // “继续”：有停止过/失败的文件就变亮（按钮上标出个数），下载中也能把停止的文件重新排队
+  if (g.hResume) {
+    int n = stoppedFileCount();
+    EnableWindow(g.hResume, n > 0 ? TRUE : FALSE);
+    std::wstring t = n > 0 ? L"继续 (" + std::to_wstring(n) + L")" : std::wstring(L"继续");
+    if (t != g.resumeBtnText) {
+      g.resumeBtnText = t;
+      SetWindowTextW(g.hResume, t.c_str());
+    }
   }
 }
 
@@ -681,12 +787,13 @@ static void selectFile(int idx, bool fromList) {
   int tab = findTabForFile(idx);
   if (tab >= 0 && g.hTabs) TabCtrl_SetCurSel(g.hTabs, tab);
   syncChunks();
+  updateFileButtons();
   g.syncingSelection = false;
 }
 
 static void syncFiles() {
-  if (!g.engine || !g.hFiles) return;
-  size_t n = g.engine->fileCount();
+  if (!g.hFiles) return;
+  size_t n = totalFileCount();
   if ((size_t)ListView_GetItemCount(g.hFiles) != n) {
     ListView_DeleteAllItems(g.hFiles);
     g.fileCache.clear();
@@ -702,7 +809,7 @@ static void syncFiles() {
     if (g.selFile < 0 || (size_t)g.selFile >= n) {
       size_t pick = 0;
       for (size_t i = 0; i < n; ++i) {
-        SnapFile sf = g.engine->snapshot(i, 0);
+        SnapFile sf = snapAt(i, 0);
         if (!sf.complete && !sf.skipped && !sf.failed) { pick = i; break; }
       }
       selectFile((int)pick, false);
@@ -715,13 +822,14 @@ static void syncFiles() {
   g.fileKind.resize(n);
   std::vector<int> redraw;
   for (size_t i = 0; i < n; ++i) {
-    SnapFile sf = g.engine->snapshot(i, 0);  // total / completed 是引擎里的分块计数，不取分块明细
+    SnapFile sf = snapAt(i, 0);  // total / completed 是引擎里的分块计数，不取分块明细
     double f = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
     std::wstring cells[kFileCols] = {
         F(sf.name),
         fileStatusText(sf),
         pctText(f),
         F(sf.complete || sf.skipped || sf.canceled ? "--" : u::fmtSpeed(sf.speed)),
+        etaText(sf),
         std::to_wstring(sf.completed) + L"/" + std::to_wstring(sf.total),
     };
     size_t k = i * (size_t)kFileCols;
@@ -744,56 +852,49 @@ static void syncFiles() {
     if (ListView_GetSubItemRect(g.hFiles, row, kColPct, LVIR_BOUNDS, &rc))
       InvalidateRect(g.hFiles, &rc, TRUE);
   }
-  if (g.hLblFiles) {
-    SetWindowTextW(g.hLblFiles, (L"文件列表：" + std::to_wstring(n) + L" 个（双击定位）").c_str());
-  }
-  bool canAct = g.running && g.selFile >= 0 && (size_t)g.selFile < n;
-  if (canAct) {
-    SnapFile sf = g.engine->snapshot((size_t)g.selFile, 0);
-    canAct = !sf.skipped && !sf.complete && !sf.failed && !sf.canceled;
-  }
-  EnableWindow(g.hStopFile, canAct ? TRUE : FALSE);
-  EnableWindow(g.hCancelFile, canAct ? TRUE : FALSE);
+  updateFileButtons();
 }
 
 static void refreshProgress() {
-  if (!g.engine) {
-    SetWindowTextW(g.hStatus, L"未开始");
-    SendMessageW(g.hBar, PBM_SETPOS, 0, 0);
+  size_t nFiles = totalFileCount();
+  if (nFiles == 0) {
+    bool resolving = anyRunning();
+    if (g.hLblFiles)
+      SetWindowTextW(g.hLblFiles, resolving ? L"正在解析模型…" : L"尚未添加模型");
+    syncFiles();
+    if (g.selFile >= 0) syncChunks();
     return;
   }
-  long long ts = g.engine->totalSize();
-  long long td = g.engine->totalDone();
-  double frac = ts > 0 ? (double)td / (double)ts : 0.0;
-  double speed = g.engine->totalSpeed();
-  double eta = speed > 1.0 ? (double)(ts - td) / speed : -1.0;
-  SendMessageW(g.hBar, PBM_SETPOS, (LPARAM)(int)(frac * 1000.0), 0);
+  long long ts = 0, td = 0;
+  double speed = 0;
+  int downloading = 0;
+  for (auto& sp : g.sessions) {
+    if (!sp->engine) continue;
+    ts += sp->engine->totalSize();
+    td += sp->engine->totalDone();
+    speed += sp->engine->totalSpeed();
+    for (size_t i = 0; i < sp->engine->fileCount(); ++i) {
+      SnapFile f = sp->engine->snapshot(i, 0);
+      if (!f.complete && !f.skipped && !f.canceled && !f.failed) ++downloading;
+    }
+  }
 
-  std::wstring s;
-  if (g.running)
-    s = L"下载中  ";
-  else if (g.engine->cancelled())
-    s = L"已停止  ";
-  else if (g.lastRc == 0 && ts > 0 && td >= ts)
-    s = L"全部完成  ";
-  else
-    s = L"就绪  ";
-  s += pctShortText(frac);  // 进度条控件已经在旁边，状态行里不再拼字符进度条
-  s += L"  " + F(u::fmtBytes((double)td)) + L" / " + F(u::fmtBytes((double)ts));
-  s += L"  " + F(u::fmtSpeed(speed));
-  s += L"  连接 " + std::to_wstring(g.engine->activeConnections());
-  // “分块 已完成/总数”已在左侧文件列表按文件显示，这里不再重复一遍
-  if (eta >= 0) s += L"  剩余 " + F(u::fmtDuration(eta));
-  SetWindowTextW(g.hStatus, s.c_str());
+  // 只保留一行整体信息：速度 + 已完成/总大小 + 下载中/全部（进度条已移除）
+  std::wstring stat = L"整体速度 " + F(u::fmtSpeed(speed)) + L"   " + F(u::fmtBytes((double)td)) +
+                      L" / " + F(u::fmtBytes((double)ts)) + L"   下载中 " + std::to_wstring(downloading) +
+                      L" / 全部 " + std::to_wstring(nFiles);
+  int stopped = stoppedFileCount();
+  if (stopped > 0) stat += L"   已停止 " + std::to_wstring(stopped);
+  if (g.hLblFiles) SetWindowTextW(g.hLblFiles, stat.c_str());
+
   syncFiles();
   if (g.selFile >= 0) syncChunks();
 }
 
 static void setRunningUi(bool running) {
-  // 下载中锁住输入相关控件；“停止”必须在下载中可点（以前被一起禁用了，等于没法停）
-  HWND offWhileRunning[] = {g.hStart, g.hSpecs, g.hOut, g.hBrowse, g.hRecent, g.hClear};
-  for (HWND h : offWhileRunning) EnableWindow(h, !running);
-  EnableWindow(g.hStop, running);
+  // 添加任务按钮常驻可用（下载中也能继续添加任务）；下载目录/设置入口按需锁定
+  (void)running;
+  EnableWindow(g.hAddTask, TRUE);
 }
 
 // ---------------------------------------------------------------- 下载线程
@@ -810,147 +911,265 @@ static http::Config makeHttp(const Settings& st) {
   return hc;
 }
 
-static void workerLoop() {
+static void workerLoop(Session* s) {
   int rc = 0;
   do {
-    if (!http::init(makeHttp(g.runSt))) {
+    if (!g.httpReady) {
       lg::error("HTTP 初始化失败(WinHTTP)");
       rc = 1;
       break;
     }
-    Resolver rs(*g.reg, g.runSt);
-    rs.revOverride = g.revOverride;
-    for (auto& spec : g.specs) {
-      if (g.cancel.load()) break;
+    Resolver rs(*s->reg, s->st);
+    rs.revOverride = s->revOverride;
+    for (auto& specRaw : s->specs) {
+      if (s->cancel.load()) break;
+      // 写法后面的 "#sha256" 只用来比对/校验，不参与站点解析
+      std::string userSha, spec = Engine::stripHashSpec(specRaw, &userSha);
+      if (!userSha.empty()) lg::info("按填写的 sha256 比对: " + u::lower(userSha).substr(0, 16) + "…");
       std::vector<std::string> notes;
-      std::vector<Resolved> v = rs.resolve(spec, &g.cancel, &notes);
+      std::vector<Resolved> v = rs.resolve(spec, &s->cancel, &notes);
       for (auto& n : notes) lg::info(n);
-      if (g.cancel.load()) {
+      if (s->cancel.load()) {
         lg::warn("已取消（未开始下载）");
         break;
       }
       if (v.empty()) {
         lg::error("未解析到文件: " + spec);
-        ++g.resolveFail;
+        ++s->resolveFail;
         continue;
       }
       for (auto& r : v) {
         if (!r.ok()) {
           lg::error("无法下载 " + spec + ": " + r.error);
-          ++g.resolveFail;
+          ++s->resolveFail;
           continue;
         }
+        if (!userSha.empty()) {
+          if (!r.sha256.empty() && u::lower(r.sha256) != u::lower(userSha))
+            lg::warn(r.fileName() + " 站点给的 sha256 与你写的不同，按你写的校验");
+          r.sha256 = userSha;
+        }
         std::vector<std::string> n2;
-        if (!g.engine->addFile(std::move(r), &n2)) {
+        if (!s->engine->addFile(std::move(r), &n2)) {
           for (auto& n : n2) lg::warn(n);
-          ++g.resolveFail;
+          ++s->resolveFail;
+        } else {
+          for (auto& n : n2) lg::info(n);
         }
       }
-      PostMessageW(g.hMain, WM_APP_FILES, (WPARAM)g.engine->fileCount(), 0);
+      PostMessageW(g.hMain, WM_APP_FILES, 0, 0);
     }
-    if (g.cancel.load() && g.engine->fileCount() == 0) {
+    if (s->cancel.load() && s->engine->fileCount() == 0) {
       rc = 130;
       break;
     }
-    if (g.engine->fileCount() == 0) {
-      rc = g.resolveFail ? 1 : 0;
+    if (s->engine->fileCount() == 0) {
+      rc = s->resolveFail ? 1 : 0;
       break;
     }
-    lg::info("开始下载 " + std::to_string(g.engine->fileCount()) + " 个文件，线程 " +
-             std::to_string(g.runSt.threads) + "，分块 " + std::to_string(g.runSt.chunkMB) + "MB");
-    rc = g.engine->run(&g.cancel);
-    if (g.resolveFail && rc == 0) rc = 1;
+    lg::info("开始下载 " + std::to_string(s->engine->fileCount()) + " 个文件，线程 " +
+             std::to_string(s->st.threads) + "，分块 " + std::to_string(s->st.chunkMB) + "MB");
+    rc = s->engine->run(&s->cancel);
+    if (s->resolveFail && rc == 0) rc = 1;
   } while (false);
-  PostMessageW(g.hMain, WM_APP_DONE, (WPARAM)rc, 0);
+  PostMessageW(g.hMain, WM_APP_DONE, (WPARAM)s->id, (LPARAM)rc);
 }
 
-static void startRun() {
-  if (g.running) return;
-  g.specs = specsFromEdit();
-  if (g.specs.empty()) {
-    // 自动化（--autostart / --exit-done）时不弹模态框，否则脚本会一直等
-    if (g.autostart || g.exitWhenDone) {
-      lg::error("模型输入框为空，未开始下载");
-      g.lastRc = 1;
-      if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
-      return;
-    }
-    MessageBoxW(g.hMain, L"请先输入模型（一行一个）", L"提示", MB_ICONINFORMATION);
+// 启动一批新任务：每个任务一个独立会话，确定后立刻开始下载；已有任务继续跑
+static void addTask(const std::vector<std::string>& specs) {
+  if (specs.empty()) {
+    lg::error("模型列表为空，未添加任务");
+    if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
     return;
   }
   if (g.st.sitesCsv.empty()) {
-    if (g.autostart || g.exitWhenDone) {
-      lg::error("没有勾选任何站点，未开始下载");
-      g.lastRc = 1;
+    lg::error("没有勾选任何站点，未添加任务");
+    if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
+    return;
+  }
+  if (!g.httpReady) {
+    if (!http::init(makeHttp(g.st))) {
+      lg::error("HTTP 初始化失败(WinHTTP)");
       if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
       return;
     }
-    MessageBoxW(g.hMain, L"请至少勾选一个站点", L"提示", MB_ICONINFORMATION);
-    return;
+    g.httpReady = true;
   }
   u::makeDirs(g.st.outDir);
   lg::setLogFile(u::pathJoin(g.st.outDir, "download.log"));
-  // 开始下载时自动记住这次用的目录和模型，下次启动直接填好
   rememberDir(g.st.outDir);
-  g.st.lastModels = u::join(g.specs, "|");
+  g.st.lastModels = u::join(specs, "|");
   autoSaveSettings();
   g.savedOutDir = g.st.outDir;
 
-  g.runSt = g.st;
-  g.resolveFail = 0;
-  g.lastRc = 0;
-  g.selFile = -1;
-  g.cancel.store(false);
-  g.reg = std::make_unique<SiteRegistry>();
-  g.reg->configure(g.runSt);
-  g.engine = std::make_unique<Engine>(g.runSt, *g.reg);
-  g.running = true;
+  auto sp = std::make_unique<Session>();
+  sp->id = g.nextSessionId++;
+  sp->st = g.st;
+  sp->revOverride = g.revOverride;
+  sp->specs = specs;
+  sp->reg = std::make_unique<SiteRegistry>();
+  sp->reg->configure(sp->st);
+  sp->engine = std::make_unique<Engine>(sp->st, *sp->reg);
+  sp->running = true;
+  lg::info("添加任务 #" + std::to_string(sp->id) + ": " + std::to_string(specs.size()) +
+           " 个输入, 目录 " + g.st.outDir);
+  Session* raw = sp.get();
+  g.sessions.push_back(std::move(sp));
   setRunningUi(true);
-  ListView_DeleteAllItems(g.hFiles);
-  rebuildTabs();
-  syncChunks();
-  SendMessageW(g.hBar, PBM_SETPOS, 0, 0);
-  lg::info("界面开始: " + std::to_string(g.specs.size()) + " 个输入, 目录 " + g.st.outDir);
-  g.worker = std::thread(workerLoop);
+  syncFiles();
+  raw->worker = std::thread(workerLoop, raw);
 }
 
-static void stopRun() {
-  if (!g.running) return;
-  g.cancel.store(true);
-  if (g.engine) g.engine->requestCancel();
-  lg::warn("正在停止…（已完成的分块会保存，可继续）");
+// 断点还在（.part/.state）：在原会话上把 run() 再跑一遍，列表里的行不变，进度接着涨
+static void resumeWorkerLoop(Session* s) {
+  int rc = 130;
+  if (!s->cancel.load()) rc = s->engine->run(&s->cancel);
+  PostMessageW(g.hMain, WM_APP_DONE, (WPARAM)s->id, (LPARAM)rc);
+}
+
+// “继续”：把停止过（或有失败项）的文件重新排队。会话已结束就重新跑 run()，
+// 还在跑（同会话里别的文件在下）就直接塞回当前队列
+static void resumeStoppedSessions() {
+  int started = 0, requeued = 0, files = 0;
+  for (auto& sp : g.sessions) {
+    Session* s = sp.get();
+    if (!s->engine) continue;
+    if (s->running) {
+      int q = s->engine->requeueStoppedFiles();
+      if (q > 0) {
+        files += q;
+        ++requeued;
+      }
+      continue;
+    }
+    if (!sessionNeedsResume(s)) continue;
+    int q = s->engine->requeueStoppedFiles();
+    if (q <= 0) continue;
+    s->cancel.store(false);
+    s->done = false;
+    s->running = true;
+    ++started;
+    files += q;
+    s->worker = std::thread(resumeWorkerLoop, s);
+  }
+  if (started == 0 && requeued == 0) {
+    lg::warn("没有可继续的文件：要么还在下载中，要么都已经下完，要么断点已删除（需重新添加任务）");
+    if (!g.exitWhenDone)
+      MessageBoxW(g.hMain,
+                  L"没有可继续的文件。\n\n还在下载中的任务不用继续；用过“取消”的文件断点已被删除，"
+                  L"需要重新“添加下载任务”。",
+                  L"继续下载", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+  lg::info("继续 " + std::to_string(started + requeued) + " 个任务里的 " + std::to_string(files) +
+           " 个文件（按断点续传）");
+  refreshProgress();
+  pumpLog();
 }
 
 // 只操作文件列表中选中的那一项；停止保留断点，取消删除断点
 static void stopSelectedFile(bool discard) {
-  if (!g.running || !g.engine || g.selFile < 0) return;
-  size_t idx = (size_t)g.selFile;
-  if (idx >= g.engine->fileCount()) return;
-  SnapFile sf = g.engine->snapshot(idx, 0);
-  if (!g.engine->requestStopFile(idx, discard)) return;
+  if (g.selFile < 0 || (size_t)g.selFile >= totalFileCount()) return;
+  size_t local = 0;
+  Session* s = locateFile((size_t)g.selFile, &local);
+  if (!s || !s->engine) return;
+  SnapFile sf = s->engine->snapshot(local, 0);
+  if (sf.complete || sf.skipped) return;  // 下完/跳过的没什么可停
+  if (discard) {
+    if (s->engine->fileDiscarded(local)) return;
+    // 取消会删掉断点文件，先让用户确认（默认按钮在“否”上，误按回车不会丢进度）
+    std::wstring msg = L"取消下载会删除该文件的断点文件（.part / .state），已下载的进度将丢失。\n\n确定要取消 " +
+                       W(sf.name) + L" 吗？";
+    if (MessageBoxW(g.hMain, msg.c_str(), L"确认取消", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+  }
+  if (!s->engine->requestStopFile(local, discard)) return;
   lg::warn(std::string(discard ? "取消: " : "停止: ") + sf.name);
   syncFiles();
   syncChunks();
 }
 
-static void onDone(int rc) {
-  g.running = false;
-  g.lastRc = rc;
-  if (g.worker.joinable()) g.worker.join();
-  setRunningUi(false);
+// 只继续选中的那一个文件（会话还在跑就直接塞回队列，已结束就把 run() 再跑一遍）
+static void resumeSelectedFile() {
+  int idx = g.selFile;
+  if (idx < 0 || (size_t)idx >= totalFileCount()) return;
+  size_t local = 0;
+  Session* s = locateFile((size_t)idx, &local);
+  if (!s || !s->engine) return;
+  if (!s->engine->requeueStoppedFile(local)) {
+    lg::warn("这个文件不能继续：要么还在下载中/已完成，要么断点已被删除（需重新添加任务）");
+    return;
+  }
+  if (!s->running) {
+    s->cancel.store(false);
+    s->done = false;
+    s->running = true;
+    setRunningUi(true);
+    s->worker = std::thread(resumeWorkerLoop, s);
+  }
+  syncFiles();
+  syncChunks();
+  updateFileButtons();
+}
+
+// 右键文件行：停止 / 取消 / 继续（每个文件单独控制）
+static void showFileMenu(int idx) {
+  if (idx < 0 || (size_t)idx >= totalFileCount()) return;
+  selectFile(idx, true);
+  SnapFile sf = snapAt((size_t)idx, 0);
+  size_t local = 0;
+  Session* s = locateFile((size_t)idx, &local);
+  bool canceled = sf.canceled || (s && s->engine && s->engine->fileDiscarded(local));
+  // 取消（删断点）对“已停止/失败但断点还在”的行也有意义，所以只排除完成/跳过/已取消
+  bool canCancel = !sf.skipped && !sf.complete && !canceled;
+  bool canStop = canCancel && !sf.failed && !sf.canceled;
+  bool canResume = s && !sf.skipped && !sf.complete && !canceled && (sf.failed || sf.canceled);
+  HMENU pm = CreatePopupMenu();
+  AppendMenuW(pm, MF_STRING | (canStop ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_STOP_FILE,
+              L"停止下载（保留断点）");
+  AppendMenuW(pm, MF_STRING | (canResume ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_RESUME,
+              L"继续下载（从断点接着传）");
+  AppendMenuW(pm, MF_STRING | (canCancel ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CANCEL_FILE,
+              L"取消下载（删除断点）");
+  AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(pm, MF_STRING, (UINT_PTR)IDM_OPEN_OUT, L"在资源管理器中定位");
+  POINT pt{};
+  GetCursorPos(&pt);
+  int cmd = (int)TrackPopupMenuEx(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g.hMain, nullptr);
+  DestroyMenu(pm);
+  if (cmd == IDC_STOP_FILE)
+    stopSelectedFile(false);
+  else if (cmd == IDC_RESUME)
+    resumeSelectedFile();
+  else if (cmd == IDC_CANCEL_FILE)
+    stopSelectedFile(true);
+  else if (cmd == IDM_OPEN_OUT)
+    openOutDir(sf.outPath);
+}
+
+static void onDone(uint64_t id, int rc) {
+  Session* done = nullptr;
+  for (auto& sp : g.sessions)
+    if (sp->id == id) { done = sp.get(); break; }
+  if (!done) return;
+  if (done->worker.joinable()) done->worker.join();
+  done->running = false;
+  done->done = true;
+  done->lastRc = rc;
+  if (rc == 0)
+    lg::info("任务 #" + std::to_string(id) + " 完成");
+  else if (rc == 130) {
+    if (done->engine && done->engine->hasDiscardedFiles())
+      lg::warn("任务 #" + std::to_string(id) + " 已取消选中项，断点已删除（要重下请重新添加任务）");
+    if (done->engine && done->engine->stoppedFiles() > 0)
+      lg::warn("任务 #" + std::to_string(id) + " 已停止 " + std::to_string(done->engine->stoppedFiles()) +
+               " 个文件，点“继续”可从断点接着下");
+  } else
+    lg::error("任务 #" + std::to_string(id) + " 存在失败项 (代码 " + std::to_string(rc) + ")，点“继续”可重试");
+
+  g.lastRc = rc ? rc : g.lastRc;
   refreshProgress();
   pumpLog();
-  if (rc == 0)
-    lg::info("全部完成");
-  else if (rc == 130) {
-    if (g.engine && g.engine->hasDiscardedFiles())
-      lg::warn("已取消选中项，断点已删除");
-    else
-      lg::warn("已停止，再次点击“开始下载”可从断点继续");
-  }
-  else
-    lg::error("结束，存在失败项 (代码 " + std::to_string(rc) + ")");
-  if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
+  if (g.exitWhenDone && !anyRunning()) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
 }
 
 // ---------------------------------------------------------------- 动作
@@ -960,10 +1179,21 @@ static std::string configPathNow() {
   return g.configPath.empty() ? u::pathJoin(Config::exeDir(), "settings.ini") : g.configPath;
 }
 
-static std::vector<std::string> specsFromEdit() {
+static std::vector<std::string> specsFromEdit(HWND edit) {
   std::vector<std::string> v;
-  for (auto& line : u::split(A(editTextW(g.hSpecs)), '\n', false)) {
+  if (!edit) return v;
+  for (auto& line : u::split(A(editTextW(edit)), '\n', false)) {
     std::string s = u::trim(line);
+    if (!s.empty()) v.push_back(s);
+  }
+  return v;
+}
+
+// settings.ini 里记住的上次模型列表（用 | 分隔）
+static std::vector<std::string> lastModelsFromSettings() {
+  std::vector<std::string> v;
+  for (auto& p : u::split(g.st.lastModels, '|', false)) {
+    std::string s = u::trim(p);
     if (!s.empty()) v.push_back(s);
   }
   return v;
@@ -1010,7 +1240,6 @@ static void autoSaveSettings() {
 static void autoSaveUi() {
   readControlsToSettings();
   rememberDir(g.st.outDir);
-  g.st.lastModels = u::join(specsFromEdit(), "|");
   autoSaveSettings();
   if (g.savedOutDir != g.st.outDir) {
     lg::info("已记住下载目录: " + g.st.outDir);
@@ -1061,11 +1290,11 @@ static void showRecentMenu() {
     std::string d = g.st.recentDirs[(size_t)(cmd - IDM_RECENT_BASE)];
     setEdit(g.hOut, d);
     autoSaveUi();
-    SetWindowTextW(g.hStatus, (L"已切换下载目录: " + W(d)).c_str());
+    lg::info("已切换下载目录: " + d);
   } else if (cmd == IDM_CLEAR_RECENT) {
     g.st.recentDirs.clear();
     autoSaveSettings();
-    SetWindowTextW(g.hStatus, L"已清除最近目录记录");
+    lg::info("已清除最近目录记录");
   }
 }
 
@@ -1085,7 +1314,6 @@ static void openOutDir(const std::string& selectPath) {
 static void saveConfig() {
   readControlsToSettings();
   rememberDir(g.st.outDir);
-  g.st.lastModels = u::join(specsFromEdit(), "|");
   Config cfg;
   cfg.s = g.st;
   std::string p = g.configPath.empty() ? u::pathJoin(Config::exeDir(), "settings.ini") : g.configPath;
@@ -1127,8 +1355,8 @@ static void placeSettingsWindow() {
 }
 
 static void openSettings() {
-  if (g.running) {
-    MessageBoxW(g.hMain, L"下载进行中不能修改设置，请先停止。", L"提示", MB_ICONINFORMATION);
+  if (anyRunning()) {
+    MessageBoxW(g.hMain, L"下载进行中不能修改设置，请等当前任务结束。", L"提示", MB_ICONINFORMATION);
     return;
   }
   if (!g.hSettings) return;
@@ -1155,6 +1383,112 @@ static void closeSettings(bool commit) {
   SetForegroundWindow(g.hMain);
 }
 
+// ---------------------------------------------------------------- 添加下载任务对话框
+
+static void placeAddTaskWindow() {
+  if (!g.hTaskDlg || !g.hMain) return;
+  RECT rc{};
+  GetWindowRect(g.hMain, &rc);
+  RECT wa = rc;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(MonitorFromWindow(g.hMain, MONITOR_DEFAULTTONEAREST), &mi)) wa = mi.rcWork;
+  int w = Sc(520), ht = Sc(300);
+  if (w > wa.right - wa.left - Sc(24)) w = wa.right - wa.left - Sc(24);
+  if (ht > wa.bottom - wa.top - Sc(24)) ht = wa.bottom - wa.top - Sc(24);
+  int x = rc.left + ((rc.right - rc.left) - w) / 2;
+  int y = rc.top + ((rc.bottom - rc.top) - ht) / 2;
+  if (x > wa.right - Sc(8) - w) x = wa.right - Sc(8) - w;
+  if (y > wa.bottom - Sc(8) - ht) y = wa.bottom - Sc(8) - ht;
+  if (x < wa.left + Sc(8)) x = wa.left + Sc(8);
+  if (y < wa.top + Sc(8)) y = wa.top + Sc(8);
+  SetWindowPos(g.hTaskDlg, HWND_TOP, x, y, w, ht, SWP_NOACTIVATE);
+}
+
+static void closeAddTask(bool commit) {
+  if (!IsWindow(g.hTaskDlg)) return;
+  if (commit) {
+    std::vector<std::string> specs = specsFromEdit(g.hTaskSpecs);
+    if (specs.empty()) {
+      MessageBoxW(g.hTaskDlg, L"请至少输入一个大模型名字（一行一个）", L"提示", MB_ICONINFORMATION);
+      return;
+    }
+    SetWindowTextW(g.hTaskSpecs, L"");
+    ShowWindow(g.hTaskDlg, SW_HIDE);
+    EnableWindow(g.hMain, TRUE);
+    SetForegroundWindow(g.hMain);
+    addTask(specs);
+    return;
+  }
+  // 取消：保留输入内容，重新打开还能接着改
+  ShowWindow(g.hTaskDlg, SW_HIDE);
+  EnableWindow(g.hMain, TRUE);
+  SetForegroundWindow(g.hMain);
+}
+
+static void openAddTask() {
+  if (!g.hTaskDlg) return;
+  placeAddTaskWindow();
+  ShowWindow(g.hTaskDlg, SW_SHOW);
+  EnableWindow(g.hMain, FALSE);
+  SetForegroundWindow(g.hTaskDlg);
+  SetFocus(g.hTaskSpecs);
+}
+
+static void layoutAddTask(HWND h, int cw, int ch) {
+  (void)h;
+  int x = Sc(12), m = Sc(8), btnH = Sc(26), labelH = Sc(18);
+  MoveWindow(GetDlgItem(h, IDC_TASK_LABEL), x, m, cw - 2 * x, labelH, TRUE);
+  int top = m + labelH + Sc(4);
+  int bottom = ch - btnH - m;
+  MoveWindow(g.hTaskSpecs, x, top, cw - 2 * x, bottom - top - m, TRUE);
+  MoveWindow(GetDlgItem(h, IDC_TASK_OK), cw - x - Sc(160), bottom, Sc(74), btnH, TRUE);
+  MoveWindow(GetDlgItem(h, IDC_TASK_CANCEL), cw - x - Sc(78), bottom, Sc(74), btnH, TRUE);
+}
+
+static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      HWND lbl = nullptr;
+      mkStatic(h, &lbl, IDC_TASK_LABEL, L"模型名字（一行一个；要校验/跳过重复可在后面加 #sha256）");
+      g.hTaskSpecs = mkEdit(h, IDC_TASK_SPECS, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
+      SendMessageW(g.hTaskSpecs, EM_SETLIMITTEXT, (WPARAM)200000, 0);
+      SendMessageW(g.hTaskSpecs, WM_SETFONT, (WPARAM)g.mono, TRUE);
+      mkButton(h, IDC_TASK_OK, L"确定并下载", true);
+      mkButton(h, IDC_TASK_CANCEL, L"取消", false);
+      RECT rc{};
+      GetClientRect(h, &rc);
+      layoutAddTask(h, rc.right, rc.bottom);
+      return 0;
+    }
+    case WM_SIZE:
+      layoutAddTask(h, LOWORD(lp), HIWORD(lp));
+      return 0;
+    case WM_COMMAND: {
+      int id = LOWORD(wp);
+      if (HIWORD(wp) == BN_CLICKED) {
+        if (id == IDC_TASK_OK) { closeAddTask(true); return 0; }
+        if (id == IDC_TASK_CANCEL) { closeAddTask(false); return 0; }
+      }
+      if (id == IDOK) {  // Enter：IsDialogMessage 会发 IDOK
+        closeAddTask(true);
+        return 0;
+      }
+      if (id == IDCANCEL) {  // Esc（IsDialogMessage 会发 IDCANCEL）
+        closeAddTask(false);
+        return 0;
+      }
+      return 0;
+    }
+    case WM_CLOSE:
+      closeAddTask(false);
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(h, msg, wp, lp);
+}
+
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -1173,6 +1507,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       g.hOpt[1] = mkCheck(h, IDC_OPT_VERIFY, L"sha256 校验");
       g.hOpt[2] = mkCheck(h, IDC_OPT_TREE, L"按仓库建子目录");
       g.hOpt[3] = mkCheck(h, IDC_OPT_FORCE, L"覆盖已存在文件");
+      g.hOpt[4] = mkCheck(h, IDC_OPT_HASHSKIP, L"sha256 台账跳过重复");
       g.hSave = mkButton(h, IDC_SAVE, L"保存设置", false);
       g.hLoad = mkButton(h, IDC_LOAD, L"载入设置", false);
       mkButton(h, IDC_SETTINGS_OK, L"确定", true);
@@ -1219,17 +1554,6 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void clearList() {
-  if (g.running) return;
-  g.engine.reset();
-  g.reg.reset();
-  g.selFile = -1;
-  ListView_DeleteAllItems(g.hFiles);
-  rebuildTabs();
-  syncChunks();
-  SendMessageW(g.hBar, PBM_SETPOS, 0, 0);
-  SetWindowTextW(g.hStatus, L"已清除列表");
-}
 
 static void updateDpiScale() {
   float s = 1.0f;
@@ -1251,12 +1575,6 @@ static void layout(HWND h, int cw, int ch) {
   int bwBrowse = Sc(72), bwOpen = Sc(88), bwRecent = Sc(64);
 
   int y = m;
-  MoveWindow(g.hLblModels, x, y, cw - 2 * x, labelH, TRUE);
-  y += labelH + Sc(2);
-  int specsH = Sc(56);
-  MoveWindow(g.hSpecs, x, y, cw - 2 * x, specsH, TRUE);
-  y += specsH + m;
-
   // 下载目录：主界面保留这一行，其余选项移到设置窗口
   MoveWindow(g.hLblOut, x, y + Sc(3), Sc(60), labelH, TRUE);
   int outX = x + Sc(64);
@@ -1268,17 +1586,11 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hOpenOut, cw - x - bwOpen, y, bwOpen, btnH, TRUE);
   y += rowH + m;
 
-  // 主操作按钮
-  MoveWindow(g.hStart, x, y, Sc(96), btnH, TRUE);
-  MoveWindow(g.hStop, x + Sc(96) + m, y, Sc(72), btnH, TRUE);
-  MoveWindow(g.hClear, x + Sc(96) + m + Sc(72) + m, y, Sc(88), btnH, TRUE);
+  // 添加下载任务（唯一入口，点开对话框输入模型名，确定后立即开始下载）
+  MoveWindow(g.hAddTask, x, y, Sc(148), btnH, TRUE);
+  // “继续”是任务级操作（把停止过/失败的文件重新排队），跟添加按钮放同一行
+  MoveWindow(g.hResume, x + Sc(156), y, Sc(84), btnH, TRUE);
   y += btnH + m;
-
-  // 总进度
-  int barw = Sc(220);
-  MoveWindow(g.hBar, x, y + Sc(3), barw, Sc(18), TRUE);
-  MoveWindow(g.hStatus, x + barw + m, y, cw - x - barw - m - x, Sc(22), TRUE);
-  y += Sc(26) + m;
 
   // 下半区：左文件列表 / 右文件详情 Tab + 底部日志
   int gap = Sc(6), lblH = Sc(17), fileRowH = btnH;
@@ -1294,18 +1606,18 @@ static void layout(HWND h, int cw, int ch) {
   if (logH < Sc(50)) logH = Sc(50);
 
   int availW = cw - 2 * x - m;
-  // 左侧要显示 文件/状态/进度/速度/分块 五列，分多一点宽度
-  int leftW = (int)(availW * 0.44f);
-  if (leftW < Sc(420)) leftW = Sc(420);
+  // 左侧要显示 文件/状态/进度/速度/剩余/分块 六列，分多一点宽度
+  int leftW = (int)(availW * 0.50f);
+  if (leftW < Sc(480)) leftW = Sc(480);
   if (leftW > availW - Sc(300)) leftW = availW - Sc(300);
   if (leftW < Sc(220)) leftW = Sc(220);
   int rx = x + leftW + m;
   int rightW = cw - x - rx;
 
-  int fileBtnW = Sc(84);
+  int fileBtnW = Sc(64);  // 只有“停止”“取消”两个字，按钮不用太宽
   int fx = x + leftW - fileBtnW * 2 - m;
   // “文件”列吸收左栏多余宽度（其余列固定），窗口加宽时文件名不用被截断
-  int nameW = leftW - Sc(58 + 88 + 78 + 60) - Sc(20);  // 20 留给竖直滚动条
+  int nameW = leftW - Sc(52 + 64 + 84 + 56 + 56) - Sc(20);  // 20 留给竖直滚动条
   if (nameW < Sc(100)) nameW = Sc(100);
   SendMessageW(g.hFiles, LVM_SETCOLUMNWIDTH, (WPARAM)kColName, (LPARAM)nameW);
   MoveWindow(g.hLblFiles, x, y, fx - x - m, fileRowH, TRUE);
@@ -1313,9 +1625,8 @@ static void layout(HWND h, int cw, int ch) {
   MoveWindow(g.hCancelFile, fx + fileBtnW + m, y, fileBtnW, fileRowH, TRUE);
   MoveWindow(g.hFiles, x, y + fileRowH + gap, leftW, listH, TRUE);
 
-  // 这一行只在失败/跳过时显示原因（名字与进度都归左侧列表）
-  MoveWindow(g.hLblChunks, rx, y, rightW, fileRowH, TRUE);
-  MoveWindow(g.hTabs, rx, y + fileRowH + gap, rightW, listH, TRUE);
+  // 右侧 Tab 从标题行顶部开始（这一行已不再单独放提示文字）
+  MoveWindow(g.hTabs, rx, y, rightW, listH + fileRowH + gap, TRUE);
   layoutChunkPanes();
 
   int logY = y + splitH + gap;
@@ -1389,10 +1700,11 @@ static void onCreate(HWND h) {
   g.hSettings = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"AmdlSettingsWindowClass", L"设置",
                                 WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT,
                                 CW_USEDEFAULT, Sc(620), Sc(290), h, nullptr, GetModuleHandleW(nullptr), nullptr);
-  mkStatic(h, &g.hLblModels, IDC_LBL_MODELS, L"大模型名字（一行一个）");
-  g.hSpecs = mkEdit(h, IDC_SPECS, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
-  SendMessageW(g.hSpecs, EM_SETLIMITTEXT, (WPARAM)200000, 0);  // 默认只有 30000 字
-  SendMessageW(g.hSpecs, WM_SETFONT, (WPARAM)g.mono, TRUE);
+  // 添加下载任务对话框：拥有者为主窗口，平时隐藏，点按钮弹出
+  g.hTaskDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"AmdlAddTaskWindowClass",
+                               L"添加下载任务", WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                               CW_USEDEFAULT, CW_USEDEFAULT, Sc(520), Sc(300), h, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
 
   mkStatic(h, &g.hLblOut, IDC_LBL_OUT, L"下载目录");
   g.hOut = mkEdit(h, IDC_OUT, 0);
@@ -1400,30 +1712,23 @@ static void onCreate(HWND h) {
   g.hOpenOut = mkButton(h, IDC_OPENOUT, L"打开目录", false);
   g.hRecent = mkButton(h, IDC_RECENT, L"最近…", false);
 
-  g.hStart = mkButton(h, IDC_START, L"开始下载", true);
-  g.hStop = mkButton(h, IDC_STOP, L"停止", false);
-  g.hClear = mkButton(h, IDC_CLEAR, L"清除列表", false);
+  g.hAddTask = mkButton(h, IDC_ADD_TASK, L"+ 添加下载任务", true);
 
-  g.hBar = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 0, 10, 10, h,
-                           (HMENU)(INT_PTR)IDC_BAR, GetModuleHandleW(nullptr), nullptr);
-  SendMessageW(g.hBar, PBM_SETRANGE32, 0, 1000);
-  g.hStatus = CreateWindowExW(0, L"STATIC", L"未开始", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, h,
-                              (HMENU)(INT_PTR)IDC_STATUS, GetModuleHandleW(nullptr), nullptr);
-  SendMessageW(g.hStatus, WM_SETFONT, (WPARAM)g.font, TRUE);
-
-  mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"文件列表（双击定位）");
-  g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止选中", false);
-  g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消选中", false);
+  mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"尚未添加模型");
+  g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止", false);
+  g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消", false);
+  // “继续”：把停止过/失败的文件重新排队（断点还在就接着传），不用重新添加任务
+  g.hResume = mkButton(h, IDC_RESUME, L"继续", false);
   EnableWindow(g.hStopFile, FALSE);
   EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
   addCol(g.hFiles, kColName, L"文件", 146);
-  addCol(g.hFiles, kColStatus, L"状态", 58);
-  addCol(g.hFiles, kColPct, L"进度", 88);  // 自绘：一条铺满单元格的彩色进度条（见 onFileListDraw）
-  addCol(g.hFiles, kColSpeed, L"速度", 78);
-  addCol(g.hFiles, kColChunks, L"分块", 60);
+  addCol(g.hFiles, kColStatus, L"状态", 52);
+  addCol(g.hFiles, kColPct, L"进度", 64);  // 自绘：一条铺满单元格的彩色进度条（见 onFileListDraw）
+  addCol(g.hFiles, kColSpeed, L"速度", 84);
+  addCol(g.hFiles, kColEta, L"剩余", 56);
+  addCol(g.hFiles, kColChunks, L"分块", 56);
 
-  mkStatic(h, &g.hLblChunks, IDC_LBL_CHUNKS, L"");
   g.hTabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP, 0, 0,
                             10, 10, h, (HMENU)(INT_PTR)IDC_TABS, GetModuleHandleW(nullptr), nullptr);
   SendMessageW(g.hTabs, WM_SETFONT, (WPARAM)g.font, TRUE);
@@ -1447,8 +1752,8 @@ static void onCreate(HWND h) {
   AppendMenuW(m1, MF_STRING, IDM_EXIT, L"退出");
   AppendMenuW(bar, MF_POPUP, (UINT_PTR)m1, L"文件");
   HMENU m2 = CreatePopupMenu();
-  AppendMenuW(m2, MF_STRING, IDM_START, L"开始下载");
-  AppendMenuW(m2, MF_STRING, IDM_STOP, L"停止");
+  AppendMenuW(m2, MF_STRING, IDM_ADD_TASK, L"添加下载任务…");
+  AppendMenuW(m2, MF_STRING, IDM_RESUME, L"继续已停止/失败的任务");
   AppendMenuW(bar, MF_POPUP, (UINT_PTR)m2, L"下载");
   HMENU m3 = CreatePopupMenu();
   AppendMenuW(m3, MF_STRING, IDM_CLEARLOG, L"清空日志显示");
@@ -1471,23 +1776,23 @@ static void onCreate(HWND h) {
   }
   applyCliOverrides();
   applySettingsToControls();
-  if (!g.specs.empty())
-    setEdit(g.hSpecs, u::join(g.specs, "\r\n"));
-  else if (!g.st.lastModels.empty()) {  // 没有命令行参数时，回填上次输入的模型
-    std::vector<std::string> last;
-    for (auto& p : u::split(g.st.lastModels, '|', false)) {
-      std::string s = u::trim(p);
-      if (!s.empty()) last.push_back(s);
-    }
+  if (!g.specs.empty()) {
+    // 命令行给了模型：预填到“添加下载任务”对话框，点确定即开始（--autostart 则启动后直接开始）
+    setEdit(g.hTaskSpecs, u::join(g.specs, "\r\n"));
+    lg::info("命令行预填模型 " + std::to_string(g.specs.size()) + " 个");
+  } else {
+    // 没有命令行任务时，把上次的模型填进“添加下载任务”对话框，点按钮即可复用
+    std::vector<std::string> last = lastModelsFromSettings();
     if (!last.empty()) {
-      setEdit(g.hSpecs, u::join(last, "\r\n"));
-      lg::info("已载入上次的模型输入（" + std::to_string(last.size()) + " 行）");
+      setEdit(g.hTaskSpecs, u::join(last, "\r\n"));
+      lg::info("已载入上次的模型列表（" + std::to_string(last.size()) + " 个，点“添加下载任务”可复用）");
     }
   }
   g.fileToken = g.st.token;
   g.savedOutDir = u::trim(editText(g.hOut));
   g.logSeq = lg::seqNow();
-  setRunningUi(false);  // 空闲时“停止”先禁用，下载中才变亮
+  setRunningUi(false);  // “停止/取消”默认灰显，选中可操作的文件行才变亮
+  refreshProgress();    // 初始状态显示“尚未添加模型”
   lg::info("图形界面已启动");
   SetTimer(h, kTimerRefresh, 250, nullptr);
 }
@@ -1522,41 +1827,38 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == kTimerRefresh) {
         pumpLog();
-        if (g.running) refreshProgress();
+        if (anyRunning()) refreshProgress();
       }
       return 0;
     case WM_APP_FILES:
       syncFiles();
       return 0;
     case WM_APP_DONE:
-      onDone((int)wp);
+      onDone((uint64_t)wp, (int)lp);
       return 0;
     case WM_COMMAND: {
       int id = LOWORD(wp);
       UINT code = HIWORD(wp);
-      // 主界面只自动记住下载目录和模型输入；其它参数在设置窗口里确认
-      bool paramEdit = code == EN_KILLFOCUS && (id == IDC_OUT || id == IDC_SPECS);
+      // 主界面只自动记住下载目录；其它参数在设置窗口里确认
+      bool paramEdit = code == EN_KILLFOCUS && id == IDC_OUT;
       if (paramEdit) {
         autoSaveUi();
         return 0;
       }
       switch (id) {
-        case IDC_START:
-        case IDM_START:
-          startRun();
+        case IDC_ADD_TASK:
+        case IDM_ADD_TASK:
+          openAddTask();
           break;
-        case IDC_STOP:
-        case IDM_STOP:
-          stopRun();
+        case IDC_RESUME:
+        case IDM_RESUME:
+          resumeStoppedSessions();
           break;
         case IDC_STOP_FILE:
           stopSelectedFile(false);
           break;
         case IDC_CANCEL_FILE:
           stopSelectedFile(true);
-          break;
-        case IDC_CLEAR:
-          clearList();
           break;
         case IDC_BROWSE:
         case IDM_OPEN_DIR:
@@ -1602,34 +1904,43 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           NMLISTVIEW* lv = (NMLISTVIEW*)lp;
           if ((lv->uNewState & LVIS_SELECTED) && !(lv->uOldState & LVIS_SELECTED)) {
             selectFile((int)lv->lParam, true);
+          } else if (!(lv->uNewState & LVIS_SELECTED) && (lv->uOldState & LVIS_SELECTED) &&
+                     ListView_GetSelectedCount(g.hFiles) == 0) {
+            selectFile(-1, true);  // 没有选中行了：按钮回到灰显
           }
         } else if (nm->code == NM_DBLCLK) {
           NMLISTVIEW* lv = (NMLISTVIEW*)lp;
-          if (g.engine && (size_t)lv->lParam < g.engine->fileCount()) {
-            SnapFile sf = g.engine->snapshot((size_t)lv->lParam, 0);
+          if (lv->lParam >= 0 && (size_t)lv->lParam < totalFileCount()) {
+            SnapFile sf = snapAt((size_t)lv->lParam, 0);
             openOutDir(sf.outPath);
           }
+        } else if (nm->code == NM_RCLICK) {
+          NMLISTVIEW* lv = (NMLISTVIEW*)lp;
+          if (lv->iItem >= 0) showFileMenu(lv->iItem);
         }
       }
       return 0;
     }
     case WM_CLOSE: {
+      if (IsWindow(g.hTaskDlg) && IsWindowVisible(g.hTaskDlg)) closeAddTask(false);
       if (IsWindow(g.hSettings) && IsWindowVisible(g.hSettings)) closeSettings(false);  // 丢弃未确认的设置
       autoSaveUi();  // 退出前把当前目录/模型写回 settings.ini
-      if (g.running) {
-        g.cancel.store(true);
-        if (g.engine) g.engine->requestCancel();
-        if (g.worker.joinable()) g.worker.join();
-        g.running = false;
+      // 先通知所有会话停止，再统一 join；HTTP 请求会因 cancel 标志尽快返回
+      for (auto& sp : g.sessions) {
+        if (!sp->running) continue;
+        sp->cancel.store(true);
+        if (sp->engine) sp->engine->requestCancel();
       }
+      for (auto& sp : g.sessions)
+        if (sp->worker.joinable()) sp->worker.join();
       KillTimer(h, kTimerRefresh);
       DestroyWindow(h);
       return 0;
     }
     case WM_DESTROY:
-      if (g.worker.joinable()) g.worker.join();
-      g.engine.reset();
-      g.reg.reset();
+      for (auto& sp : g.sessions)
+        if (sp->worker.joinable()) sp->worker.join();
+      g.sessions.clear();
       http::shutdown();
       if (g.font) DeleteObject(g.font);
       if (g.mono) DeleteObject(g.mono);
@@ -1765,6 +2076,13 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
   sc.hIconSm = hSmall;
   RegisterClassExW(&sc);
 
+  WNDCLASSEXW tc = wc;
+  tc.lpfnWndProc = AddTaskProc;
+  tc.lpszClassName = L"AmdlAddTaskWindowClass";
+  tc.hIcon = hSmall;
+  tc.hIconSm = hSmall;
+  RegisterClassExW(&tc);
+
   {
     float s = 1.0f;
     if (FARPROC f2 = GetProcAddress(user, "GetProcessDpi")) {
@@ -1785,10 +2103,20 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
   ShowWindow(h, show == 0 ? SW_SHOWNORMAL : show);
   UpdateWindow(h);
 
-  if (g.autostart) startRun();
+  if (g.autostart) {
+    // 命令行给了模型就用命令行的；否则沿用上次记住的模型（没有就等用户点“添加下载任务”）
+    std::vector<std::string> specs = g.specs.empty() ? lastModelsFromSettings() : g.specs;
+    if (!specs.empty()) {
+      addTask(specs);
+    } else if (g.exitWhenDone) {  // 自动化模式没有任务就没必要干等
+      g.lastRc = 1;
+      PostMessageW(h, WM_CLOSE, 0, 0);
+    }
+  }
 
   MSG m{};
   while (GetMessageW(&m, nullptr, 0, 0)) {
+    if (g.hTaskDlg && IsWindowVisible(g.hTaskDlg) && IsDialogMessageW(g.hTaskDlg, &m)) continue;
     if (g.hSettings && IsDialogMessageW(g.hSettings, &m)) continue;
     if (IsDialogMessageW(h, &m)) continue;
     TranslateMessage(&m);

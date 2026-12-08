@@ -66,6 +66,12 @@ std::string Config::defaultPath() {
   return u::pathJoin(d, "settings.ini");
 }
 
+std::string defaultDownloadDir() {
+  std::string d = Config::exeDir();
+  if (d.empty()) d = ".";
+  return u::pathJoin(d, "downloads");
+}
+
 bool Config::load(const std::string& iniPath) {
   path = iniPath;
   std::string text;
@@ -111,6 +117,7 @@ bool Config::load(const std::string& iniPath) {
     else if (key == "ascii_ui") st.asciiUi = toBool(val, st.asciiUi);
     else if (key == "ui_color") st.uiColor = toBool(val, st.uiColor);
     else if (key == "verify_sha256") st.verifySha256 = toBool(val, st.verifySha256);
+    else if (key == "hash_skip") st.hashSkip = toBool(val, st.hashSkip);
     else if (key == "tree_layout") st.treeLayout = toBool(val, st.treeLayout);
     else if (key == "recent_dirs") st.recentDirs = splitPipe(val);
     else if (key == "last_models") st.lastModels = val;
@@ -171,6 +178,9 @@ static std::string serialize(const Settings& st) {
   flag("verify_sha256", st.verifySha256);
   t += "# 是否按 仓库/路径 建立子目录保存\n";
   flag("tree_layout", st.treeLayout);
+  t += "# 下载前用 sha256 台账比对本地文件：同样的内容不重复下载（换名也可硬链接复用），\n"
+       "# 台账是下载目录下的 sha256.txt 与每个文件旁的 <文件名>.sha256.txt\n";
+  flag("hash_skip", st.hashSkip);
   t += "# 最近用过的下载目录（界面自动记录，用 | 分隔，最多 8 个）\n";
   str("recent_dirs", joinPipe(st.recentDirs));
   t += "# 上次输入的模型（界面自动记录，用 | 分隔）\n";

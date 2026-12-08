@@ -26,7 +26,7 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
 | `src/log.{h,cpp}` | 线程安全日志，同时进 `download.log` 与界面（`lg::since(seq)` 供界面增量取） |
 | `src/config.{h,cpp}` | `Settings` 结构 + `settings.ini` 读写（`load()` / `toText()` / `sampleText()` / `saveTo()`） |
 | `src/sites.{h,cpp}` | 站点注册表：解析仓库/rev/路径 → 下载 URL；tree/search API；自定义站点（`site.*` 键） |
-| `src/download.{h,cpp}` | 下载引擎 `Engine`：分块调度、多站点轮转、断点续传（`.part` + `.state`）、sha256 校验、`snapshot()` |
+| `src/download.{h,cpp}` | 下载引擎 `Engine`：分块调度、多站点轮转、断点续传（`.part` + `.state`）、sha256 校验与**本地台账跳过**（`sha256.txt` / `<名>.sha256.txt` / 硬链接复用）、`snapshot()`、可重入的 `run()` 与 `requeueStoppedFiles()` |
 | `src/ui.{h,cpp}` | 控制台界面（ANSI/VT） |
 | `src/main.cpp` | 控制台入口、命令行解析 |
 | `src/gui.cpp` | GUI 入口 `wWinMain`、控件布局、下载线程、250ms 定时刷新 |
@@ -78,6 +78,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 - 这里的 shell 是 **PowerShell 5.1**：不支持 `&&`（用 `;` 或分两条），需要 cmd 语法时用 `cmd /c "..."`。
 - **不要在命令行字符串里写中文智能引号（“ ”）**：PowerShell 会当字符串定界符，报 `UnexpectedToken`。
+  脚本里也一样：双引号字符串内部的 `“ ”` 会被当成定界符（`"  点“继续”之后"` 会断在 `“` 上，
+  表达式语句里直接报 `UnexpectedToken`），单引号字符串里则没事 —— 写测试脚本时**表达式里的中文引号一律去掉**，
+  用 `[继续]` 这种写法。
 - 中文输出前先 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。
 
 ### 3.3 编译细节
@@ -94,52 +97,89 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 ### 3.4 GUI 相关
 
-- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+；
-  设置窗 1005~1009、1013/1014、1200~1203、1300+、1450/1451；菜单 2001~；1470 已停用但编号保留）。
+- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+、1500、1505；
+  设置窗 1005~1009、1013/1014、1200~1204、1300+、1450/1451；任务对话框 1501~1504；菜单 2001~（2011 设置、2012 添加任务、2013 继续）；
+  1470 已停用但编号保留，1001/1010/1011/1012 是旧的模型框/开始/停止/清除，已移除但编号保留，1015/1016 是已移除的总进度条/状态栏）。
   新增控件请**追加到枚举末尾**，不要插队，否则测试脚本的映射全部错位。
-- **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 用 `chunkRowOrder()` 排序 **下载中 → 等待 → 失败 → 完成**
-  （同状态内按分块号 `stable_sort`，行不会每帧乱跳），行数不变时用 `setCell()` 只写文本变了的单元格，
-  并把一帧内的写入包在 `WM_SETREDRAW FALSE/TRUE` + 一次 `RedrawWindow` 里（状态变化会让整列重排，
-  一格一格刷会跳）；列表显示/隐藏只在切换文件时做一次（`g.shownChunk`）。左列表同理用 `g.fileCache`。
-- **进度显示**：总进度用 `msctls_progress32`（`IDC_BAR`）；每个文件的进度画在左侧列表的“进度”列里
+- **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 先把已完成（`state==2`）的分块过滤掉，
+  再按 **下载中 → 等待 → 失败** 排序（同状态内按分块号 `stable_sort`，行不会每帧乱跳），行数不变时用
+  `setCell()` 只写文本变了的单元格，并把一帧内的写入包在 `WM_SETREDRAW FALSE/TRUE` + 一次 `RedrawWindow`
+  里（状态变化会让整列重排，一格一格刷会跳）；列表显示/隐藏只在切换文件时做一次（`g.shownChunk`）。
+  左列表同理用 `g.fileCache`。右侧只显示未完成分块：完成的分块会从列表消失，行数随之减少。
+- **进度显示**：主界面**没有进度条控件**（`IDC_BAR` 已移除、编号保留）；每个文件的进度画在左侧列表的“进度”列里
   （`onFileListDraw()` 处理 `NM_CUSTOMDRAW`：只画一条铺满单元格的彩色条、不写百分比数字，比例与颜色取自
-  `g.fileFrac` / `g.fileKind`，只在数值变化时 `InvalidateRect` 那一格）。不要再为每个文件建进度条控件，
-  也不要在状态栏/列表里用 `█░` 拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
+  `g.fileFrac` / `g.fileKind`，只在数值变化时 `InvalidateRect` 那一格）。整体信息只有文件列表标题行（`IDC_LBL_FILES`）
+  一行：整体速度 + 已完成/总大小 + 下载中/全部模型数。不要再为每个文件建进度条控件，
+  也不要在列表里用 `█░` 拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
   自绘格注意两点：选中行**不要**填 `COLOR_HIGHLIGHT`（会在进度条四周留下一圈假边框，用淡蓝 `#D8ECFA`）；
   `CDDS_ITEMPOSTPAINT` 要自己补画该格并返回 `CDRF_SKIPDEFAULT`，`selectFile()` 只设 `LVIS_SELECTED`
   不设 `LVIS_FOCUSED`，否则 ListView 画的焦点框会套在进度条外面。
-- `setRunningUi()`：下载中 `IDC_STOP` 必须 `EnableWindow(TRUE)`（曾被连带禁用导致停不下来）；
-  下载中禁用的是 `IDC_START` / 输入框 / 目录框 / `浏览…` / `最近…` / `清除列表`。
+- `setRunningUi()`：主界面已没有“开始/停止/清除”按钮，`+ 添加下载任务`（`IDC_ADD_TASK`=1500）常驻可用，
+  下载中也可以追加任务；`停止`/`取消` 默认灰显，选中可操作的文件行才变亮。
 - 设置窗口不能用 `CW_USEDEFAULT` 定位（会跑到显示器左上角），打开前调 `placeSettingsWindow()` 居中到主窗口。
-- 主窗口与设置窗口是两个注册的窗口类：`AmdlGuiWindowClass` / `AmdlSettingsWindowClass`。
+- 三个注册的窗口类：`AmdlGuiWindowClass` / `AmdlSettingsWindowClass` / `AmdlAddTaskWindowClass`。
   设置窗平时隐藏，由菜单命令 `IDM_SETTINGS`（2011）显示并禁用主窗；`确定`=提交+自动保存，`取消`=还原快照。
-- 主窗口下半区左侧是文件列表（`文件 / 状态 / 进度 / 速度 / 分块` 五列，`kFileCols = 5`，列号见 `enum FileCol`），
+  “添加下载任务”对话框（`IDM_ADD_TASK`=2012 / 按钮 1500）也是隐藏的顶层窗口，打开时禁用主窗，
+  `确定并下载`（1503）= 读出多行 EDIT（1502）后立即 `addTask()`，`取消`/Esc（1504 / `IDCANCEL`）关闭。
+  消息循环里要对可见的 `hTaskDlg` 调 `IsDialogMessageW()`，否则 Tab/Enter/Esc 不工作。
+- 多会话：每次“添加下载任务”生成一个 `Session`（`Settings` 拷贝 + `SiteRegistry` + `Engine` + `std::thread` + `cancel`），
+  已有会话继续跑。界面用 `locateFile()/totalFileCount()/snapAt()` 把“全局文件序号”映射回某个会话，跨会话聚合文件列表、
+  Tab、整体速度与“下载中 / 全部”计数；`workerLoop(Session*)` 完成时 `PostMessage(WM_APP_DONE, id, rc)`，`onDone()` 按 id 找会话并 join。
+- 主窗口下半区左侧是文件列表（`文件 / 状态 / 进度 / 速度 / 剩余 / 分块` 六列，`kFileCols = 6`，列号见 `enum FileCol`），
   右侧 `SysTabControl32` 每个文件一页，页内一个
-  `SysListView32` 显示该文件的分块；`rebuildTabs()` 在文件数变化时重建，`selectFile()` 双向同步左侧行与 Tab。
-  Tab 上方那行（`hLblChunks`）只在失败/跳过时显示原因，不重复文件名与进度。
+  `SysListView32` 显示该文件的分块（**只列未完成的块**）；`rebuildTabs()` 在文件数变化时重建，`selectFile()` 双向同步左侧行与 Tab。
+  Tab 直接顶格，上方不再有提示行。
 - 主窗口初始尺寸 `Sc(1025) x Sc(740)`，`WM_GETMINMAXINFO` 里最小宽 `Sc(720)`；
   布局全部按客户区实时计算，改宽不需要动别处。列宽只有两处会自适应：左列表 `文件` 列（`layout()`）
   和分块列表 `错误` 列（`layoutChunkPanes()`）用 `LVM_SETCOLUMNWIDTH` 吸收剩余宽度，其余列固定。
-- 文件列表标题行右侧的 `停止选中`/`取消选中` 调 `Engine::requestStopFile(idx, discard)`：停止保留 `.part/.state`，
-  取消删除断点；只能影响选中的那一个文件，`saveStateAll()` 会跳过已取消删除的文件。
-- 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。
+- 文件列表标题行右侧的 `停止`/`取消`（ID 1400/1401）调 `Engine::requestStopFile(idx, discard)`：停止保留
+  `.part/.state`，取消先弹 `MB_YESNO | MB_DEFBUTTON2` 的“确认取消”框再删断点；只能影响选中的那一个文件，
+  `saveStateAll()` 会跳过已取消删除的文件。右键行弹出同样的停止/继续/取消/定位菜单（`showFileMenu()`，`NM_RCLICK`）。
+  两个按钮由 `updateFileButtons()` 控制，**灰显规则是分开算的**：`canCancel` = 选中行且不是完成/跳过/已 discarded；
+  `canStop` = `canCancel` 且该行不是已停止/失败（正在下的才能停）；所以“已停止”的行仍可以“取消”删断点。
+  `LVN_ITEMCHANGED` 里选中变化立即刷新（不等 250ms 定时刷新），取消所有选中会把 `g.selFile` 置回 -1。
+  **自动化脚本点“取消”后必须回答这个确认框**（找 `#32770` 标题“确认取消”，`PostMessage WM_COMMAND` + `IDYES`=6），
+  见 `test-gui.ps1` 的 `Answer-Confirm`。
+- **“继续”按钮（`IDC_RESUME`=1505 / `IDM_RESUME`=2013）不要另起一个新任务**：直接在原 `Session` 上重跑。
+  `sessionNeedsResume()` 判定（会话不在跑 + `engine->idle()` + 有 `stoppedFiles()` / `cancelled()` / `lastRc==1`），
+  `resumeStoppedSessions()` 调 `Engine::requeueStoppedFiles()`：会话还在跑（同会话别的文件在下）就把分块塞回当前队列，
+  会话已结束则 `s->cancel=false` + 起 `resumeWorkerLoop()` 线程再跑一遍 `Engine::run()`。
+  `Engine::run()` 是可重入的：开头 `running_.fetch_add(1)` + RAII 归零，并清掉 `q_/remaining_/stopWorkers_/globalMeter_`
+  （`running_` 计数就是靠它区分 live/idle，`idle()` 决定排队方式）。`stoppedFileCount()>0` 时按钮文字是 `继续 (N)`，
+  否则灰显；汇总行（1028）末尾追加 `   已停止 N`。用过“取消”的文件 `discarded`，不会被重新排队（断点已删）。
+- 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；单文件停止用 `FileJob::cancelRequested`，
+  会话停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。`Engine::jobs_` 会被解析线程追加、界面同时读快照，
+  所以容器由 `jobsMu_` 保护（读写都要拿锁，`Jobs` 里的 `FileJob` 本身指针稳定）。
+  **锁只能一层**：`addFile()` 全程持有 `jobsMu_`，它调用的哈希函数（`ensureLedger/loadKnownSha256/checkLocalSha256/
+  reuseFromLedger`）绝不能再拿 `jobsMu_` —— `std::mutex` 非递归，会 `system_error` 死锁并让进程 fast-fail
+  （退出码 `-1073740791`，日志只留下一行“开始”）。哈希表 `knownHash_` 用独立的 `hashMu_`，要读 `jobs_` 的
+  辅助函数（`requeueJobLocked`/`pushChunksLocked`）名字里就带 `Locked`，表示调用方已持锁。
 - 自动化模式（`--autostart` / `--exit-done`）**不允许弹模态框**（会把脚本卡死），需要报错就走日志 + 退出码。
 - 跨进程读取限制（写测试脚本时必须知道）：
   - 读不到：另一个进程的 **EDIT** 控件文本（`GetWindowTextW` 返回空）、`PBM_GETPOS`（恒 0）、UIA 找不到经典子控件。
-  - 读得到：STATIC/状态栏文本、`LVM_GETITEMCOUNT`、控件类名与 ID。
-  - 所以“进度条是否前进”只能靠截图（`PrintWindow(hwnd, hdc, 2)`，见 `test-gui.ps1`）。
+  - 读得到：STATIC 文本、`LVM_GETITEMCOUNT`、控件类名与 ID。
+  - 所以“是否在下载”只能靠 STATIC 汇总行文本（`IDC_LBL_FILES`=1028）+ 截图（`PrintWindow`，见 `test-gui.ps1`）。
 
 ### 3.5 约定与数据
 
 - **退出码**：`0` 全部完成；`1` 存在失败项/无有效输入；`130` 被取消（可续传）。GUI 的退出码 = 引擎结果码。
 - **断点文件**：下载目录下 `<文件名>.part` + `<文件名>.state`（JSON，记录每块状态）。删掉即从零重下。
   `.state` 里记了 `chunk` 大小，`Settings::chunkMB` **默认 64**（旧版 16），改分块大小后旧 `.state` 会被忽略并从头下载。
+- **sha256 台账**（`Settings::hashSkip`，ini 键 `hash_skip = 1`，默认开）：下完一个文件就把哈希写进
+  文件旁的 `<文件名>.sha256.txt` 和下载目录汇总的 `sha256.txt`（`<sha256>  <文件名>` 一行一条）。
+  下载前 `ensureLedger()`（懒加载，只读台账文件，**不读 `jobs_`**）+ `scanLocalHashes()`
+  （≤ `kMaxAutoHashBytes`=32MB 的本地文件现场算哈希，改过名也能认出；`kMaxLedgerHashBytes`=1GB 以上不写台账）。
+  同名文件用 `checkLocalSha256()` 比对；不同名但同哈希同大小用 `reuseFromLedger()`（先 `CreateHardLinkW`，
+  失败退回 `CopyFileW`；台账缺哈希时按大小补算，上限 16 个 / 8 GiB）。
+  期望哈希来自写法后缀 `org/仓库/文件#<64位十六进制>`（`Engine::stripHashSpec()`，**控制台与 GUI 都调它**）、
+  控制台 `--sha256 <hex>`（只对单文件写法生效）、站点自带的 `lfs.oid` / `Sha256`。
+  `--no-hash-skip` / 取消勾选设置里的“sha256 台账跳过重复”= 完全不做台账比对、也不写台账。
 - **日志**：下载目录下的 `download.log`，与界面日志同源。
-- **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 只在目录/模型变化、开始下载、关窗时自动写回，
-  参数/站点/选项在设置窗口点 `确定` 或 `保存设置` 时写回（`--config` 指定过就写那个文件，否则写 exe 同目录）。
+- **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 在下载目录/模型变化（含“添加下载任务”开始下载）、
+  关窗时自动写回，参数/站点/选项在设置窗口点 `确定` 或 `保存设置` 时写回（`--config` 指定过就写那个文件，否则写 exe 同目录）。
   列表型键用 `|` 分隔：`recent_dirs`、`last_models`。
 - **测试用的临时目录**：一律放系统临时目录（例如 `%TEMP%\opencode\amdl-*`），**不要把下载物、日志、exe 写进仓库**。
-  `.gitignore` 已忽略 `build*/`、`*.exe`、`settings.ini`、`*.log`、`models/`。
+  `.gitignore` 已忽略 `build*/`、`*.exe`、`settings.ini`、`*.log`、`models/`、`downloads/`。
 - **许可**：MIT（`LICENSE`，Copyright (c) 2026 Zhang Kun）。`res\app.rc` 里的 `LegalCopyright` 要与之一致；
   该文件保持**纯 ASCII**（rc.exe 的代码页不可控）。版本号同时改 `FILEVERSION`/`PRODUCTVERSION` 与两处字符串，并与 `CHANGELOG.md` 对齐。
 
@@ -160,12 +200,20 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - 新命令行选项：`src/main.cpp`（控制台）与 `src/gui.cpp::parseCmdLine` + `CliOver` + `applyCliOverrides()`（GUI 预填，命令行优先于 ini）。
 - 新设置项：`Settings` 字段 → `config.cpp::load()` 解析 → `serialize()` 输出 → `gui.cpp` 的 `applySettingsToControls()` / `readControlsToSettings()`。
 - 引擎能力（例如新快照字段）：`Engine::snapshot` + `SnapFile`/`SnapChunk`，控制台 `src/ui.cpp` 与 GUI `syncFiles()/syncChunks()` 各自消费。
+- 哈希/跳过：写法后缀统一走 `Engine::stripHashSpec()`（`main.cpp` 的解析循环与 `gui.cpp::workerLoop` 都要调，
+  拆出来的哈希覆盖到 `Resolved::sha256`）；台账读写全在 `download.cpp`（`ensureLedger/loadKnownSha256/scanLocalHashes/
+  recordKnownHash/checkLocalSha256/reuseFromLedger/sidecarPathFor`），开关是 `Settings::hashSkip`（控制台 `--no-hash-skip`、
+  设置窗 `IDC_OPT_HASHSKIP`=1204）。控制台专属选项（`--sha256`、`--list`）只加在 `main.cpp`，不必进 GUI 的 `CliOver`。
+- 任务级操作（例如“继续”）：菜单 `IDM_*` 与按钮 `IDC_*` 共用一个 `WM_COMMAND` 分支；跨会话聚合统计写在
+  `stoppedFileCount()/sessionNeedsResume()` 这类小函数里，界面灰显与汇总行都读它们。
 
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -MultiTabTest` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确；
-   停止选中保留断点、取消选中删除断点；多文件左侧行数与右侧 Tab 页数一致）。
+2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -MultiTabTest -ResumeTest -HashSkipTest` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确；
+   停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；多文件左侧行数与右侧 Tab 页数一致；
+   停止后点“继续”(1505) 能在同一行上接着下、断点还在、可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下）。
+   `.\test-cli.ps1 -ResumeTest` 另外验证 418MB 大文件的中断续传（网络极快时脚本会自动把 `--max-time` 压到 1 秒制造中断）。
 3. 改了行为就更新 `README.md`（用法/选项表）与 `CHANGELOG.md`；改了界面可更新 `docs\gui-screenshot.png`。
 4. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果），不要只说“应该可以”。
 5. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。
@@ -176,4 +224,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   未命中才走 hf/hf-mirror 的搜索 API；ModelScope 无公开搜索。
 - `--list` / `--info` 只在控制台版有，GUI 版没有。
 - 只支持 HTTPS（WinHTTP）；私有/gated 仓库需 `--token`，ModelScope 登录态不支持。
-- GUI 没有 ANSI 刷新界面，进度靠列表 + 日志窗格 + 状态栏。
+- GUI 没有 ANSI 刷新界面，进度靠左侧列表（自绘进度条）+ 文件列表标题汇总行 + 日志窗格。
+- sha256 台账只在**下载目录内**找文件，且**只有 ≤ 32MB 的新本地文件会现场算哈希**：用户手动放进来的
+  大模型（几百 MB、没有台账记录）认不出来，会照样下一遍 —— 这是有意的（扫盘算哈希太慢）。
+  同名文件本来就有“同大小即跳过”的旧行为兜底；台账里记过的文件（自己下过的）换名也能复用。
+  硬链接要求同一卷，跨卷自动退回复制（会多占空间，日志里写“已复制本地同样的文件”）。
+- “继续”只能救断点还在的文件：用过 `取消` 的文件 `.part/.state` 已删，只能重新添加任务。

@@ -5,8 +5,11 @@
 #include <utility>
 #include <vector>
 
+// 默认下载目录：exe 所在目录下的 downloads（GUI 与控制台共用）
+std::string defaultDownloadDir();
+
 struct Settings {
-  std::string outDir = "models";
+  std::string outDir = defaultDownloadDir();
   std::string token;
   std::string proxy;
   std::string proxyBypass;
@@ -31,6 +34,9 @@ struct Settings {
   bool uiColor = true;
   bool verifySha256 = true;
   bool treeLayout = false;  // 按 仓库/路径 保存
+  // 下载前先比对本地文件的 sha256（台账 <下载目录>\sha256.txt + 每个文件旁的 .sha256.txt）：
+  // 同样的内容不重复下载，换了名字也能靠硬链接/复制复用
+  bool hashSkip = true;
 
   std::vector<std::string> recentDirs;  // 最近用过的下载目录（GUI 自动记录，用 | 分隔）
   std::string lastModels;               // 上次输入的模型（GUI 自动记录，用 | 分隔）

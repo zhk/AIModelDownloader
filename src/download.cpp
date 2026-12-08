@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <sstream>
 #include <thread>
 
 #include "http.h"
@@ -29,7 +30,112 @@ std::string lastWinErr() {
   return std::string(b) + (s.empty() ? std::string() : (" " + s));
 }
 
+// 超过这个大小的文件不自动算 sha256（读盘太慢），改由大小判断 / 用户给哈希
+const long long kMaxAutoHashBytes = 32ll * 1024 * 1024;
+// 下完之后补台账时允许的最大文件（更大的只有站点给了哈希才记）
+const long long kMaxLedgerHashBytes = 1024ll * 1024 * 1024;
+
+bool isHexSha(const std::string& s) {
+  if (s.size() != 64) return false;
+  for (char c : s) {
+    bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// 把一行拆成两个字段（空格/制表符分隔）
+bool splitTwoFields(const std::string& line, std::string* a, std::string* b) {
+  size_t i = 0;
+  while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+  size_t s2 = i;
+  while (i < line.size() && line[i] != ' ' && line[i] != '\t') ++i;
+  if (i == s2) return false;
+  *a = line.substr(s2, i - s2);
+  while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+  if (i >= line.size()) return false;
+  *b = u::trim(line.substr(i));
+  return !b->empty();
+}
+
+// 读 sha256 清单（"<sha256>  <文件名或路径>" 一行一条，# 开头是注释）；相对路径按 baseDir 解析
+void loadShaList(const std::string& listPath, const std::string& baseDir,
+                 std::map<std::string, std::string>& into) {
+  std::string txt;
+  if (!u::readFileAll(listPath, txt)) return;
+  std::istringstream is(txt);
+  std::string line;
+  while (std::getline(is, line)) {
+    line = u::trim(line);
+    if (line.empty() || line[0] == '#') continue;
+    std::string hash, path;
+    if (!splitTwoFields(line, &hash, &path)) continue;
+    hash = u::lower(u::trim(hash));
+    if (!isHexSha(hash)) continue;
+    if (path.size() >= 2 && path[0] == '*' && path[1] == '*') continue;  // git 风格的忽略标记
+    if (path.size() >= 2 && path[0] == '*' && path[1] == '.') continue;
+    std::string full = (path.size() >= 2 && (path[1] == ':' || path[0] == '\\' || path[0] == '/'))
+                           ? path
+                           : u::pathJoin(baseDir, path);
+    into[u::lower(full)] = hash;
+  }
+}
+
+// 列目录里的普通文件（递归最多 3 层，数量封顶），用于把本地文件的哈希扫进台账
+void listFiles(const std::string& dir, int depth, std::vector<std::pair<std::string, long long>>& out,
+               size_t limit) {
+  if (depth > 3 || out.size() >= limit) return;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(u::utf8ToWide(u::pathJoin(dir, "*")).c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    std::string n = u::wideToUtf8(fd.cFileName);
+    if (n == "." || n == "..") continue;
+    std::string full = u::pathJoin(dir, n);
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      listFiles(full, depth + 1, out, limit);
+    } else if (!(fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                                        FILE_ATTRIBUTE_REPARSE_POINT))) {
+      LARGE_INTEGER sz;
+      sz.HighPart = (LONG)fd.nFileSizeHigh;
+      sz.LowPart = (LONG)fd.nFileSizeLow;
+      out.push_back(std::make_pair(full, sz.QuadPart));
+      if (out.size() >= limit) break;
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+}
+
+// 读一个 .sha256.txt 里第一条有效哈希（拿不到返回空）
+std::string firstHashInTxt(const std::string& txt) {
+  std::istringstream is(txt);
+  std::string line;
+  while (std::getline(is, line)) {
+    line = u::trim(line);
+    if (line.empty() || line[0] == '#') continue;
+    std::string hash, rest;
+    if (!splitTwoFields(line, &hash, &rest)) {
+      hash = u::lower(line);
+      if (isHexSha(hash)) return hash;
+      continue;
+    }
+    hash = u::lower(hash);
+    if (isHexSha(hash)) return hash;
+  }
+  return std::string();
+}
+
 }  // namespace
+
+std::string Engine::stripHashSpec(const std::string& spec, std::string* sha256) {
+  if (sha256) sha256->clear();
+  size_t h = spec.rfind('#');
+  if (h == std::string::npos || h + 1 >= spec.size()) return spec;
+  std::string tail = u::trim(spec.substr(h + 1));
+  if (!isHexSha(tail)) return spec;
+  if (sha256) *sha256 = tail;
+  return u::trim(spec.substr(0, h));
+}
 
 Engine::Engine(const Settings& st, const SiteRegistry& reg) : st_(st), reg_(reg) {}
 
@@ -44,8 +150,13 @@ void Engine::cancelAllJobs() {
 void Engine::requestCancel() { cancelAllJobs(); }
 
 bool Engine::requestStopFile(size_t idx, bool discard) {
-  if (idx >= jobs_.size()) return false;
-  FileJob& f = *jobs_[idx];
+  FileJob* fp = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(jobsMu_);
+    if (idx >= jobs_.size()) return false;
+    fp = jobs_[idx].get();
+  }
+  FileJob& f = *fp;
   if (f.skipped || f.complete.load() || f.cancelRequested.load()) return false;
   f.cancelRequested.store(true);
   f.discardOnCancel = discard;
@@ -67,7 +178,296 @@ bool Engine::requestStopFile(size_t idx, bool discard) {
   return true;
 }
 
+// ---------------------------------------------------------------- sha256 台账
+
+std::string Engine::sidecarPathFor(const std::string& outPath) { return outPath + ".sha256.txt"; }
+
+std::string Engine::hashFileAt(const std::string& utf8Path) const {
+  HANDLE h = CreateFileW(u::utf8ToWide(utf8Path).c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return std::string();
+  u::Sha256 sh;
+  if (!sh.begin()) {
+    CloseHandle(h);
+    return std::string();
+  }
+  std::vector<char> buf(1024 * 1024);
+  bool ok = true;
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(h, buf.data(), (DWORD)buf.size(), &got, nullptr)) {
+      ok = false;
+      break;
+    }
+    if (got == 0) break;
+    if (!sh.update(buf.data(), got)) {
+      ok = false;
+      break;
+    }
+  }
+  CloseHandle(h);
+  std::string hex;
+  if (!ok || !sh.finish(hex)) return std::string();
+  return u::lower(hex);
+}
+
+void Engine::recordKnownHash(const std::string& path, const std::string& hex) {
+  std::string h = u::lower(hex);
+  if (!isHexSha(h)) return;
+  {
+    std::lock_guard<std::mutex> lk(hashMu_);
+    knownHash_[u::lower(path)] = h;
+  }
+  std::string name = u::baseName(path);
+  u::writeFileAtomic(sidecarPathFor(path), h + "  " + name + "\n");
+  std::string agg = u::pathJoin(u::dirName(path), "sha256.txt");
+  std::string txt;
+  if (!u::readFileAll(agg, txt)) txt = "# 本目录文件的 sha256 台账（换名下载时可据此认出同样的内容）\n";
+  if (u::lower(txt).find(h) == std::string::npos && txt.size() < 512u * 1024u) {
+    if (!txt.empty() && txt.back() != '\n') txt += "\n";
+    txt += h + "  " + name + "\n";
+    u::writeFileAtomic(agg, txt);
+  }
+}
+
+void Engine::ensureLedger() {
+  if (ledgerReady_.exchange(true)) return;
+  loadKnownSha256();
+}
+
+void Engine::loadKnownSha256() {
+  // 只读台账文件，绝不碰 jobs_（addFile() 里调用时已持有 jobsMu_，重复加锁会死锁）：
+  // <下载目录>\sha256.txt 是整个目录的台账（相对路径），换名下载时靠它认出同样的内容；
+  // 每个文件旁边的 <文件名>.sha256.txt 由 scanLocalHashes() 顺带读掉
+  std::map<std::string, std::string> merged;
+  loadShaList(u::pathJoin(st_.outDir, "sha256.txt"), st_.outDir, merged);
+  if (!merged.empty()) {
+    std::lock_guard<std::mutex> lk(hashMu_);
+    for (auto& kv : merged) knownHash_[kv.first] = kv.second;
+  }
+  scanLocalHashes();
+}
+
+// 把下载目录里本地文件的哈希补进台账：旁边的 .sha256.txt 是免费的；小文件直接算
+void Engine::scanLocalHashes() {
+  if (st_.outDir.empty()) return;
+  std::vector<std::pair<std::string, long long>> files;
+  listFiles(st_.outDir, 0, files, 4000);
+  if (files.empty()) return;
+  std::map<std::string, std::string> known;
+  {
+    std::lock_guard<std::mutex> lk(hashMu_);
+    known = knownHash_;
+  }
+  std::map<std::string, std::string> add;
+  size_t hashed = 0;
+  long long hashedBytes = 0;
+  for (auto& fl : files) {
+    const std::string& p = fl.first;
+    long long sz = fl.second;
+    std::string bn = u::lower(u::baseName(p));
+    if (u::endsWith(bn, ".part") || u::endsWith(bn, ".state") || u::endsWith(bn, ".tmp") ||
+        u::endsWith(bn, ".sha256.txt") || bn == "sha256.txt")
+      continue;
+    std::string pl = u::lower(p);
+    if (known.count(pl)) continue;
+    std::string txt, h;
+    if (u::readFileAll(sidecarPathFor(p), txt)) h = firstHashInTxt(txt);
+    if (h.empty() && sz <= kMaxAutoHashBytes && hashed < 300 && hashedBytes + sz <= 512ll * 1024 * 1024) {
+      h = hashFileAt(p);
+      if (!h.empty()) {
+        ++hashed;
+        hashedBytes += sz;
+      }
+    }
+    if (!h.empty()) add[pl] = h;
+  }
+  if (!add.empty()) {
+    std::lock_guard<std::mutex> lk(hashMu_);
+    for (auto& kv : add) knownHash_[kv.first] = kv.second;
+  }
+  lg::info("扫描下载目录台账：" + std::to_string(known.size() + add.size()) + " 条，新算 " +
+           std::to_string(hashed) + " 个本地文件（" + u::fmtBytes((double)hashedBytes) + "）");
+}
+
+bool Engine::reuseFromLedger(FileJob& f, std::string* note) {
+  ensureLedger();
+  if (f.res.sha256.empty()) return false;
+  std::string want = u::lower(f.res.sha256);
+  std::vector<std::string> cand;
+  {
+    std::lock_guard<std::mutex> lk(hashMu_);
+    for (auto& kv : knownHash_) {
+      if (kv.second != want || kv.first == u::lower(f.outPath)) continue;
+      if (u::fileSize(kv.first) == f.size) cand.push_back(kv.first);  // 台账里的旧路径可能早被删了
+    }
+  }
+  for (auto& c : cand) {
+    if (u::fileSize(c) != f.size) continue;
+    if (!u::makeDirs(u::dirName(f.outPath))) continue;
+    std::wstring wsrc = u::utf8ToWide(c), wdst = u::utf8ToWide(f.outPath);
+    bool linked = CreateHardLinkW(wdst.c_str(), wsrc.c_str(), nullptr) != 0;
+    if (!linked && !CopyFileW(wsrc.c_str(), wdst.c_str(), FALSE)) continue;
+    recordKnownHash(f.outPath, want);
+    if (note) *note = (linked ? "已硬链接本地同样的文件 " : "已复制本地同样的文件 ") + c;
+    return true;
+  }
+  if (!cand.empty()) return false;
+
+  // 台账里没有这个哈希：多半是换过名字的大文件（超过 kMaxAutoHashBytes 的不会自动算哈希）。
+  // 挑“大小正好相同”的本地文件算一遍，找到就把台账补齐，下次直接命中，不用再重下。
+  std::vector<std::pair<std::string, long long>> files;
+  listFiles(st_.outDir, 0, files, 4000);
+  const std::string self = u::lower(f.outPath);
+  int tried = 0;
+  long long bytes = 0;
+  for (auto& fl : files) {
+    if (fl.second != f.size) continue;
+    std::string pl = u::lower(fl.first);
+    if (pl == self || u::endsWith(pl, ".part") || u::endsWith(pl, ".state") || u::endsWith(pl, ".tmp"))
+      continue;
+    {
+      std::lock_guard<std::mutex> lk(hashMu_);
+      if (knownHash_.count(pl)) continue;  // 台账里已经有它的哈希（不匹配才走到这里）
+    }
+    if (tried >= 16 || bytes + fl.second > 8ll * 1024 * 1024 * 1024) break;  // 最多补算 16 个 / 8 GiB
+    std::string h = hashFileAt(fl.first);
+    ++tried;
+    bytes += fl.second;
+    if (h.empty()) continue;
+    recordKnownHash(fl.first, h);
+    lg::info("补算台账: " + fl.first + " = " + h.substr(0, 16) + "…（" + u::fmtBytes((double)fl.second) + "）");
+    if (h == want) {
+      if (!u::makeDirs(u::dirName(f.outPath))) return false;
+      std::wstring wsrc = u::utf8ToWide(fl.first), wdst = u::utf8ToWide(f.outPath);
+      bool linked = CreateHardLinkW(wdst.c_str(), wsrc.c_str(), nullptr) != 0;
+      if (!linked && !CopyFileW(wsrc.c_str(), wdst.c_str(), FALSE)) return false;
+      recordKnownHash(f.outPath, want);
+      if (note) *note = (linked ? "已硬链接本地同样的文件 " : "已复制本地同样的文件 ") + fl.first;
+      return true;
+    }
+  }
+  return false;
+}
+
+int Engine::checkLocalSha256(FileJob& f, std::string* actual) {
+  ensureLedger();
+  std::string want = u::lower(f.res.sha256);
+  std::string got;
+  {
+    std::lock_guard<std::mutex> lk(hashMu_);
+    auto it = knownHash_.find(u::lower(f.outPath));
+    if (it != knownHash_.end()) got = it->second;
+  }
+  if (got.empty() && !want.empty() && f.size <= kMaxAutoHashBytes) got = hashFileAt(f.outPath);
+  if (!got.empty()) {
+    recordKnownHash(f.outPath, got);
+    *actual = got;
+    if (want.empty()) return 0;  // 只知道本地哈希、没有对照值：不能断定它是对是错
+    return got == want ? 1 : -1;
+  }
+  return 0;  // 不知道期望哈希，或文件太大没有台账：交给调用方按大小判断
+}
+
+// 复位一个“已停止/失败”的文件（调用方持有 jobsMu_）。断点没了就返回 false：那种情况只能重新添加任务
+bool Engine::requeueJobLocked(FileJob& f) {
+  if (f.skipped || f.complete.load() || f.discarded.load()) return false;
+  bool stopped = f.canceledByUser.load() || f.cancelRequested.load();
+  if (!stopped && !f.failedFlag.load()) return false;
+  if (f.chunks.empty()) return false;
+  if (f.nRunning.load() > 0) return false;  // 还有分块正在中断中，稍等片刻再点继续
+  long long partSz = u::fileSize(f.partPath);
+  if (partSz != f.size && u::fileSize(f.outPath) != f.size) return false;
+  f.cancelRequested.store(false);
+  f.canceledByUser.store(false);
+  f.discardOnCancel = false;
+  f.discarded.store(false);
+  f.failedFlag.store(false);
+  f.finalError.clear();
+  f.shaOk.store(false);
+  f.hashing.store(false);
+  f.done = 0;
+  f.nDone = 0;
+  f.nFailed = 0;
+  f.nRunning = 0;
+  f.meter.reset();
+  srcBadResize(f);
+  {
+    std::lock_guard<std::mutex> fl(f.mu);
+    for (auto& c : f.chunks) {
+      c.retries = 0;
+      c.lastError.clear();
+      if (c.state != 2) {
+        c.state = 0;
+        c.done = 0;
+      }
+    }
+  }
+  if (st_.resume && partSz == f.size) loadState(f);
+  lg::info("准备继续: " + f.res.fileName() + "（已完成 " + std::to_string(f.nDone.load()) + "/" +
+           std::to_string(f.chunks.size()) + " 块）");
+  return true;
+}
+
+// 会话还在跑时直接把没下完的分块塞回队列（调用方持有 jobsMu_）。
+// 若 run() 的监视循环已经收摊（stopWorkers_），这里什么都不做：任务马上就结束，
+// 按钮会再亮一次，用户重点一下就走“重新跑 run()”的路径。
+void Engine::pushChunksLocked(std::vector<std::pair<int, FileJob*>>& jobs) {
+  if (jobs.empty()) return;
+  std::lock_guard<std::mutex> qlk(qMu_);
+  if (stopWorkers_) return;
+  for (auto& pr : jobs) {
+    FileJob& f = *pr.second;
+    std::lock_guard<std::mutex> fl(f.mu);
+    for (size_t ci = 0; ci < f.chunks.size(); ++ci) {
+      if (f.chunks[ci].state == 2) continue;
+      int src = pickSourceLocked(f, ci);
+      if (src < 0) continue;
+      Task t;
+      t.file = pr.first;
+      t.chunk = (int)ci;
+      t.srcIdx = src;
+      t.attempt = 0;
+      q_.push_back(t);
+      ++remaining_;
+    }
+  }
+  qCv_.notify_all();
+}
+
+// “继续”：把该会话里所有“已停止/失败”的文件重新排队。
+// 会话已结束就等调用方再跑一次 run()，还在跑（同会话里别的文件在下）就立即塞回队列。
+int Engine::requeueStoppedFiles() {
+  const bool live = running_.load() > 0;
+  std::vector<std::pair<int, FileJob*>> again;  // (jobs_ 下标, 文件)，FileJob 指针稳定
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  for (size_t fi = 0; fi < jobs_.size(); ++fi)
+    if (requeueJobLocked(*jobs_[fi])) again.push_back({(int)fi, jobs_[fi].get()});
+  if (live) pushChunksLocked(again);
+  return (int)again.size();
+}
+
+// 只继续某一个文件（右键菜单用）
+bool Engine::requeueStoppedFile(size_t idx) {
+  const bool live = running_.load() > 0;
+  std::vector<std::pair<int, FileJob*>> again;
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  if (idx >= jobs_.size()) return false;
+  if (!requeueJobLocked(*jobs_[idx])) return false;
+  again.push_back({(int)idx, jobs_[idx].get()});
+  if (live) pushChunksLocked(again);
+  return true;
+}
+
+bool Engine::fileDiscarded(size_t idx) const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  if (idx >= jobs_.size()) return false;
+  return jobs_[idx]->discarded.load();
+}
+
 bool Engine::addFile(Resolved&& res, std::vector<std::string>* notes) {
+  std::lock_guard<std::mutex> jobsLk(jobsMu_);
   std::unique_ptr<FileJob> up = std::make_unique<FileJob>();
   up->res = std::move(res);
   FileJob& f = *up;
@@ -106,16 +506,42 @@ bool Engine::addFile(Resolved&& res, std::vector<std::string>* notes) {
 
   if (!st_.force && st_.skipExisting && u::fileExists(out)) {
     if (u::fileSize(out) == f.size) {
+      std::string actual;
+      int hs = st_.hashSkip ? checkLocalSha256(f, &actual) : 0;
+      if (hs >= 0) {  // sha256 已确认一致，或没有可对照的哈希（沿用按大小跳过的老行为）
+        f.skipped = true;
+        f.skipReason = hs == 1 ? "sha256 一致" : "文件已存在";
+        f.complete = true;
+        f.done = f.size;
+        jobs_.push_back(std::move(up));
+        std::string note = "已存在，跳过: " + name;
+        if (hs == 1)
+          note += "（sha256 " + actual.substr(0, 16) + "… 一致）";
+        else
+          note += "（大小一致，未校验 sha256）";
+        if (notes) notes->push_back(note);
+        return true;
+      }
+      if (notes)
+        notes->push_back("本地同名文件 sha256 与期望不符（" + actual.substr(0, 16) + "…），重新下载: " + name);
+    } else {
+      if (notes) notes->push_back("已存在但大小不符，重新下载: " + name);
+      DeleteFileW(u::utf8ToWide(out).c_str());
+    }
+  }
+
+  // 同样的内容可能已经用别的名字下过：直接硬链接/复制过来，不必再下一遍
+  if (st_.hashSkip && !st_.force && st_.skipExisting && !f.res.sha256.empty()) {
+    std::string rnote;
+    if (reuseFromLedger(f, &rnote)) {
       f.skipped = true;
-      f.skipReason = "文件已存在";
+      f.skipReason = "sha256 相同的本地文件";
       f.complete = true;
       f.done = f.size;
       jobs_.push_back(std::move(up));
-      if (notes) notes->push_back("已存在，跳过: " + name);
+      if (notes) notes->push_back("跳过下载，" + rnote + "（" + name + "）");
       return true;
     }
-    if (notes) notes->push_back("已存在但大小不符，重新下载: " + name);
-    DeleteFileW(u::utf8ToWide(out).c_str());
   }
 
   srcBadResize(f);
@@ -514,6 +940,21 @@ void Engine::workerLoop() {
 }
 
 int Engine::run(const std::atomic<bool>* cancelRequested) {
+  // GUI 里"继续"会让同一个引擎再跑一遍：先把上一轮的停止/取消/计数状态清掉
+  running_.fetch_add(1);
+  struct RunGuard {
+    Engine* e;
+    ~RunGuard() { e->running_.fetch_sub(1); }
+  } guard{this};
+  cancel_.store(false);
+  {
+    std::lock_guard<std::mutex> lk(qMu_);
+    q_.clear();
+    remaining_ = 0;
+    stopWorkers_ = false;
+  }
+  globalMeter_.reset();
+  if (st_.hashSkip) ensureLedger();
   queueAll();
   if (remaining_ <= 0) {
     finishFiles();
@@ -619,6 +1060,11 @@ void Engine::finishFiles() {
       }
       lg::info(f.res.fileName() + " sha256 校验通过");
       f.shaOk = true;
+      if (st_.hashSkip) recordKnownHash(f.outPath, f.res.sha256);
+    } else if (st_.hashSkip && f.size <= kMaxLedgerHashBytes) {
+      // 站点没给哈希（或关掉了校验）：自己算一遍记进台账，下次同样的内容就不用再下
+      std::string h = hashFileAt(f.outPath);
+      if (!h.empty()) recordKnownHash(f.outPath, h);
     }
     lg::info("完成: " + f.outPath + " (" + u::fmtBytes((double)f.size) + ")");
   }
@@ -672,24 +1118,28 @@ bool Engine::verifyFile(FileJob& f, std::string* err) {
 // ---------------------------------------------------------------- 统计 / 快照
 
 long long Engine::totalSize() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   long long v = 0;
   for (auto& j : jobs_) v += j->size;
   return v;
 }
 
 long long Engine::totalDone() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   long long v = 0;
   for (auto& j : jobs_) v += j->done.load();
   return v;
 }
 
 long long Engine::totalChunksDone() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   long long v = 0;
   for (auto& j : jobs_) v += j->nDone.load();
   return v;
 }
 
 long long Engine::totalChunks() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   long long v = 0;
   for (auto& j : jobs_) v += (long long)j->chunks.size();
   return v;
@@ -700,18 +1150,31 @@ double Engine::totalSpeed() const { return globalMeter_.rate(); }
 int Engine::activeConnections() const { return connections_.load(); }
 
 bool Engine::hasCanceledFiles() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   for (auto& j : jobs_)
     if (j->canceledByUser.load()) return true;
   return false;
 }
 
 bool Engine::hasDiscardedFiles() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   for (auto& j : jobs_)
     if (j->discarded.load()) return true;
   return false;
 }
 
+int Engine::stoppedFiles() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  int n = 0;
+  for (auto& j : jobs_) {
+    if (j->complete.load() || j->skipped || j->discarded.load()) continue;
+    if (j->canceledByUser.load() || j->cancelRequested.load()) ++n;
+  }
+  return n;
+}
+
 int Engine::runningFiles() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
   int n = 0;
   for (auto& j : jobs_)
     if (j->nRunning.load() > 0) ++n;
@@ -720,8 +1183,13 @@ int Engine::runningFiles() const {
 
 SnapFile Engine::snapshot(size_t idx, size_t maxChunks) const {
   SnapFile sf;
-  if (idx >= jobs_.size()) return sf;
-  const FileJob& f = *jobs_[idx];
+  const FileJob* fp = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(jobsMu_);
+    if (idx >= jobs_.size()) return sf;
+    fp = jobs_[idx].get();
+  }
+  const FileJob& f = *fp;
   sf.name = f.res.repo.empty() ? f.res.path : (f.res.repo + "/" + f.res.path);
   sf.outPath = f.outPath;
   sf.size = f.size;

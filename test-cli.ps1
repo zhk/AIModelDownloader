@@ -44,6 +44,7 @@ Write-Host "临时目录  : $Tmp"
 Write-Host '=== 1) --help ==='
 $h = & $Exe --help 2>&1 | Out-String
 Chk ($h -match '--threads' -and $h -match '--max-time') '帮助文本包含关键选项'
+Chk ($h -match '--sha256' -and $h -match '--no-hash-skip') '帮助文本含 sha256 相关新选项'
 
 Write-Host '=== 2) --init（命令行选项先覆盖再写出）==='
 $cfg = Join-Path $Tmp 's.ini'
@@ -55,6 +56,7 @@ Chk ($ini -match '(?m)^chunk_mb = 8$') 'chunk_mb = 8'
 Chk ($ini -match '(?m)^sites = hf-mirror$') 'sites = hf-mirror'
 Chk ($ini -match '(?m)^recent_dirs =') '含 recent_dirs 键'
 Chk ($ini -match '(?m)^last_models =') '含 last_models 键'
+Chk ($ini -match '(?m)^hash_skip = 1$') '含 hash_skip = 1（默认开台账跳过）'
 Chk ($h -match '\(默认 64\)') '帮助文本里分块默认 64MB'
 $defCfg = Join-Path $Tmp 's-default.ini'
 & $Exe --init --config $defCfg 2>&1 | Out-Null
@@ -103,12 +105,49 @@ Add-Content $cfg2 -Encoding UTF8 "`nsite.mymirror = https://hf-mirror.com/{repo}
 $sites = & $Exe -s mymirror --info Qwen/Qwen2.5-0.5B-Instruct/merges.txt --config $cfg2 2>&1 | Out-String
 Chk ($sites -match 'mymirror') '自定义站点可被解析并使用'
 
+Write-Host '=== 9) sha256 台账：跳过重复下载 / 改名后本地复用 ==='
+$hz = Join-Path $Tmp 'hash'
+Remove-Item $hz -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $hz | Out-Null
+$hzOut = & $Exe 'Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json' -o $hz -c 4 -t 6 --no-ui --yes 2>&1 | Out-String
+Chk ($LASTEXITCODE -eq 0) '首次下载退出码 = 0' ("实际 $LASTEXITCODE")
+Chk (Test-Path (Join-Path $hz 'sha256.txt')) '下载目录写了台账 sha256.txt'
+Chk (Test-Path (Join-Path $hz 'tokenizer.json.sha256.txt')) '文件旁写了 tokenizer.json.sha256.txt'
+Rename-Item (Join-Path $hz 'tokenizer.json') 'renamed.json' -Force
+$dup = & $Exe 'Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json' -o $hz -c 4 -t 6 --no-ui --yes 2>&1 | Out-String
+Chk ($LASTEXITCODE -eq 0 -and $dup -match '跳过\s+Qwen') '改名后下同一个文件应跳过' ("退出码 $LASTEXITCODE")
+Chk ($dup -match '硬链接|复制') '跳过靠本地复用（硬链接或复制）'
+Chk ((Sha (Join-Path $hz 'tokenizer.json')) -eq $tokSha) '复用出来的文件 sha256 与基线一致'
+
+Write-Host '=== 9b) 写法带 #sha256 / --sha256 / --no-hash-skip ==='
+$hz2 = Join-Path $Tmp 'hash2'
+Remove-Item $hz2 -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $hz2 | Out-Null
+$d1 = & $Exe "Qwen/Qwen2.5-0.5B-Instruct/merges.txt#$merSha" -o $hz2 -c 4 -t 6 --no-ui --yes 2>&1 | Out-String
+Chk ($LASTEXITCODE -eq 0 -and $d1 -match '完成\s+Qwen') '带 #sha256 的写法能下载并校验' ("退出码 $LASTEXITCODE")
+Rename-Item (Join-Path $hz2 'merges.txt') 'm2.txt' -Force
+$d2 = & $Exe "Qwen/Qwen2.5-0.5B-Instruct/merges.txt#$merSha" -o $hz2 -c 4 -t 6 --no-ui --yes 2>&1 | Out-String
+Chk ($LASTEXITCODE -eq 0 -and $d2 -match '跳过\s+Qwen') '带 #sha256 且本地已有（改名）应跳过' ("退出码 $LASTEXITCODE")
+Rename-Item (Join-Path $hz2 'merges.txt') 'm3.txt' -Force
+Remove-Item (Join-Path $hz2 'sha256.txt') -Force -ErrorAction SilentlyContinue
+$d3 = & $Exe "Qwen/Qwen2.5-0.5B-Instruct/merges.txt#$merSha" -o $hz2 -c 4 -t 6 --no-ui --yes --no-hash-skip 2>&1 | Out-String
+Chk ($LASTEXITCODE -eq 0 -and $d3 -match '完成\s+Qwen' -and $d3 -notmatch '跳过\s+Qwen') '--no-hash-skip 时不做台账比对（重新下载）' ("退出码 $LASTEXITCODE")
+
 if ($ResumeTest) {
-  Write-Host '=== 9) 大文件中断 -> 续传 -> 校验（-ResumeTest）==='
+  Write-Host '=== 10) 大文件中断 -> 续传 -> 校验（-ResumeTest）==='
   $big = Join-Path $Tmp 'big'
-  & $Exe Xenova/bert-base-uncased/onnx/model.onnx -o $big -c 4 -t 8 --max-time 25 --no-ui --yes 2>&1 | Out-Null
+  # 时限压到 4 秒：链路极快时 418MB 也能下完，那就退到 1 秒再制造一次中断
+  $mtSec = 4
+  & $Exe Xenova/bert-base-uncased/onnx/model.onnx -o $big -c 4 -t 8 --max-time $mtSec --no-ui --yes 2>&1 | Out-Null
   $rc1 = $LASTEXITCODE
-  Chk ($rc1 -eq 130) '中断后退出码 = 130' ("实际 $rc1")
+  if ($rc1 -eq 0) {
+    Remove-Item (Join-Path $big 'model.onnx*') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $big 'sha256.txt') -Force -ErrorAction SilentlyContinue
+    $mtSec = 1
+    & $Exe Xenova/bert-base-uncased/onnx/model.onnx -o $big -c 4 -t 8 --max-time $mtSec --no-ui --yes 2>&1 | Out-Null
+    $rc1 = $LASTEXITCODE
+  }
+  Chk ($rc1 -eq 130) "中断后退出码 = 130 (--max-time $mtSec)" ("实际 $rc1")
   Chk (Test-Path (Join-Path $big 'model.onnx.part')) '.part 已保留'
   Chk (Test-Path (Join-Path $big 'model.onnx.state')) '.state 已保留'
   & $Exe Xenova/bert-base-uncased/onnx/model.onnx -o $big -c 4 -t 8 --no-ui --yes 2>&1 | Out-Null

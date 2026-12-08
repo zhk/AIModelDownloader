@@ -41,9 +41,12 @@ void usage(const char* argv0) {
       "  org/仓库/*.safetensors         通配符\n"
       "  https://...                    任意直接 URL\n"
       "  文件名.ext                     按文件名搜索（含常见重打包仓库规则）\n"
-      "  仓库名@修订版/文件             例: org/repo@main/config.json\n\n"
+      "  仓库名@修订版/文件             例: org/repo@main/config.json\n"
+      "  任意写法#sha256                例: org/repo/model.gguf#c038...（64 位十六进制）\n"
+      "                                 本地（含改过名的）已有同 sha256 的文件就不再下载：\n"
+      "                                 ≤ 32MB 自动哈希比对，更大的靠 <下载目录>\\sha256.txt 台账\n\n"
       "选项:\n"
-      "  -o, --out DIR        下载目录 (默认 settings.ini 的 out_dir)\n"
+      "  -o, --out DIR        下载目录 (默认 <exe 所在目录>\\downloads 或 settings.ini 的 out_dir)\n"
       "  -t, --threads N      并发线程数 (默认 8)\n"
       "  -c, --chunk-mb N     分块大小 MB (默认 64)\n"
       "  -s, --sites A,B      站点列表 (默认 hf,hf-mirror,modelscope)\n"
@@ -56,6 +59,9 @@ void usage(const char* argv0) {
       "      --force          覆盖已存在文件\n"
       "      --no-resume      不使用断点续传\n"
       "      --no-verify      不校验站点提供的 sha256\n"
+      "      --sha256 H       指定要比对/校验的 sha256(64 位十六进制)，本地已有同样内容就不再下载\n"
+      "                       （只对只解析出一个文件的写法有效；多文件请写成 写法#sha256）\n"
+      "      --no-hash-skip   关掉本地 sha256 台账比对（默认开启；--force 会强制重下）\n"
       "      --max-time N     N 秒后自动停止(分块进度保存，可续传)\n"
       "      --list           只列出仓库文件，不下载\n"
       "      --info           只探测文件与各站点情况\n"
@@ -100,6 +106,8 @@ int main(int argc, char** argv) {
   std::string repoOverride, fileOverride, revOverride, includeOverride, tokenOverride, outOverride, sitesOverride,
       logPath;
   int threadsOverride = 0, chunkOverride = 0, maxTimeOverride = 0;
+  std::string shaOverride;
+  bool noHashSkip = false;
   bool forceOverride = false, noResume = false, noVerify = false, treeOverride = false, ascii = false,
        noColor = false, yes = false, listOnly = false, infoOnly = false, initCfg = false, forceUi = false,
        noUi = false;
@@ -148,6 +156,10 @@ int main(int argc, char** argv) {
       noResume = true;
     } else if (a == "--no-verify") {
       noVerify = true;
+    } else if (a == "--sha256") {
+      shaOverride = next("sha256");
+    } else if (a == "--no-hash-skip") {
+      noHashSkip = true;
     } else if (a == "--ascii") {
       ascii = true;
     } else if (a == "--ui") {
@@ -198,6 +210,15 @@ int main(int argc, char** argv) {
   if (forceOverride) st.force = true;
   if (noResume) st.resume = false;
   if (noVerify) st.verifySha256 = false;
+  if (noHashSkip) st.hashSkip = false;
+  if (!shaOverride.empty()) {
+    std::string chk;
+    if (Engine::stripHashSpec("x#" + shaOverride, &chk).size() != 1 || chk.empty()) {
+      printf("--sha256 需要 64 位十六进制哈希（收到: %s）\n", shaOverride.c_str());
+      return 2;
+    }
+    shaOverride = u::lower(chk);
+  }
   if (maxTimeOverride > 0) st.maxTimeSec = maxTimeOverride;
   if (ascii) st.asciiUi = true;
   if (noColor) st.uiColor = false;
@@ -206,7 +227,7 @@ int main(int argc, char** argv) {
   if (st.chunkMB < 1) st.chunkMB = 1;
   if (st.maxChunkLines < 0) st.maxChunkLines = 0;
 
-  if (st.outDir.empty()) st.outDir = "models";
+  if (st.outDir.empty()) st.outDir = defaultDownloadDir();
   if (!u::pathIsAbsolute(st.outDir)) st.outDir = u::makeAbsolute(st.outDir);
   if (initCfg) {
     std::string p = configPath.empty() ? "settings.ini" : configPath;
@@ -274,7 +295,11 @@ int main(int argc, char** argv) {
 
   bool listMode = listOnly;
   int failures = 0;
-  for (auto& spec : specs) {
+  for (auto& specRaw : specs) {
+    // 写法后面可以跟 "#sha256"（64 位十六进制）：先比对本地文件的哈希，同样的内容不再下载
+    std::string userSha, spec = Engine::stripHashSpec(specRaw, &userSha);
+    if (!userSha.empty())
+      printf("  · 按你给的 sha256 比对: %s…\n", u::lower(userSha).substr(0, 16).c_str());
     if (listMode) {
       std::string repo = repoFromSpec(spec);
       printf("\n仓库 %s 的文件:\n", repo.c_str());
@@ -314,7 +339,21 @@ int main(int argc, char** argv) {
       ++failures;
       continue;
     }
+    // --sha256 是给“这一个写法只解析出一个文件”用的；多文件写法请在每个写法后面自己写 #sha256
+    if (userSha.empty() && !shaOverride.empty()) {
+      if (resolved.size() == 1) {
+        userSha = shaOverride;
+        printf("  · 按 --sha256 比对: %s…\n", userSha.substr(0, 16).c_str());
+      } else
+        printf("  · --sha256 对“%s”不起作用：它解析出 %zu 个文件，请写成 写法#sha256\n", specRaw.c_str(),
+               resolved.size());
+    }
     for (auto& r : resolved) {
+      if (!userSha.empty()) {
+        if (!r.sha256.empty() && u::lower(r.sha256) != u::lower(userSha))
+          printf("  · 注意：站点给的 sha256 与你写的不同，按你写的校验\n");
+        r.sha256 = userSha;
+      }
       if (infoOnly) {
         printf("\n%s (%s)\n", r.path.c_str(), u::fmtBytes((double)r.size).c_str());
         if (!r.error.empty()) printf("  错误: %s\n", r.error.c_str());
@@ -329,7 +368,9 @@ int main(int argc, char** argv) {
         ++failures;
         continue;
       }
-      engine.addFile(std::move(r), &notes);
+      std::vector<std::string> an;
+      engine.addFile(std::move(r), &an);
+      for (auto& n : an) printf("  · %s\n", n.c_str());
     }
   }
 

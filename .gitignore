@@ -6,5 +6,6 @@ out/
 *.pdb
 *.exe
 models/
+downloads/
 settings.ini
 *.log
