@@ -111,6 +111,8 @@ enum {
 };
 
 static const UINT_PTR kTimerRefresh = 1;
+// “继续”点早了（那一行已经显示“已停止”，可分块还在中断中）时自动补一次重试
+static const UINT_PTR kTimerResumeRetry = 3;
 
 // 一次“添加下载任务”对应一个独立会话：自己的解析结果、引擎、线程与取消标志。
 // 多个会话并发下载，界面跨会话聚合文件列表 / 速度 / 进度。
@@ -145,6 +147,11 @@ struct App {
   // 文件列表标题行右侧的两个按钮：1400 会按选中行切换“停止”/“继续”（不再单独放“继续”按钮）
   HWND hStopFile = nullptr, hCancelFile = nullptr;
   std::wstring stopBtnText;  // 1400 上次的文字，避免每帧 SetWindowText
+  std::wstring summaryText;  // 整体信息那一行（1028）上次的文字，同上
+  int summaryStopped = -1;   // 上一次写进汇总行的“已停止 N”，没有下载在跑时靠它判断要不要重写
+  int summaryDiscarded = -1;  // 上一次统计到的“断点已被删掉”的会话数，同上（延迟删除时靠它发现变化）
+  int resumeRetryUsed = 0;   // 这一次点“继续”已经自动重试过几次（分块还没退出时）
+  int resumeRetrySel = -1;   // 重试对应的文件序号；用户换了选中行就放弃重试
   HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
   HWND hSettings = nullptr;
   std::vector<std::unique_ptr<Session>> sessions;
@@ -481,6 +488,15 @@ static int stoppedFileCount() {
   int n = 0;
   for (auto& sp : g.sessions)
     if (sp->engine) n += sp->engine->stoppedFiles();
+  return n;
+}
+
+// 断点已经被“取消”删掉的文件数：取消时如果还有分块没退出，删除是在引擎里延迟发生的，
+// 空闲的那一拍要靠它的变化发现“现在真的删掉了”，然后重写那一行的状态列
+static int discardedFileCount() {
+  int n = 0;
+  for (auto& sp : g.sessions)
+    if (sp->engine) n += sp->engine->discardedFiles();
   return n;
 }
 
@@ -961,44 +977,51 @@ static void syncFiles() {
   updateFileButtons();
 }
 
-static void refreshProgress() {
+// 整体信息那一行（文件列表标题）：速度 + 已完成/总大小 + 下载中/全部（+ 已停止 N）。
+// 只在文字真的变了时才 SetWindowTextW：250ms 定时器也会调它，避免反复重设 STATIC 造成闪烁
+static void updateSummaryLine() {
+  if (!g.hLblFiles) return;
   size_t nFiles = totalFileCount();
+  std::wstring stat;
   if (nFiles == 0) {
     // 整体信息那一行不放“正在解析…”：中途也能添加任务，这一行留给已在下载的任务，
     // 解析状态显示在左侧列表里属于该任务自己的那一行（见 syncFiles 的占位行）
     int pending = pendingSessionCount();
-    if (g.hLblFiles) {
-      std::wstring t = pending > 0
-                           ? L"已添加 " + std::to_wstring(pending) + L" 个任务，状态见下方列表"
-                           : std::wstring(L"尚未添加模型");
-      SetWindowTextW(g.hLblFiles, t.c_str());
+    stat = pending > 0 ? L"已添加 " + std::to_wstring(pending) + L" 个任务，状态见下方列表"
+                       : std::wstring(L"尚未添加模型");
+    g.summaryStopped = 0;
+    g.summaryDiscarded = discardedFileCount();
+  } else {
+    long long ts = 0, td = 0;
+    double speed = 0;
+    int downloading = 0;
+    for (auto& sp : g.sessions) {
+      if (!sp->engine) continue;
+      ts += sp->engine->totalSize();
+      td += sp->engine->totalDone();
+      speed += sp->engine->totalSpeed();
+      for (size_t i = 0; i < sp->engine->fileCount(); ++i) {
+        SnapFile f = sp->engine->snapshot(i, 0);
+        if (!f.complete && !f.skipped && !f.canceled && !f.failed) ++downloading;
+      }
     }
-    syncFiles();
-    if (g.selFile >= 0) syncChunks();
-    return;
+    // 只保留一行整体信息：速度 + 已完成/总大小 + 下载中/全部（进度条已移除）
+    stat = L"整体速度 " + F(u::fmtSpeed(speed)) + L"   " + F(u::fmtBytes((double)td)) + L" / " +
+           F(u::fmtBytes((double)ts)) + L"   下载中 " + std::to_wstring(downloading) + L" / 全部 " +
+           std::to_wstring(nFiles);
+    // “已停止 N”只数断点还在的文件：用过“取消”的（discarded）已经被从 stoppedFiles() 里排掉了
+    int stopped = stoppedFileCount();
+    if (stopped > 0) stat += L"   已停止 " + std::to_wstring(stopped);
+    g.summaryStopped = stopped;
+    g.summaryDiscarded = discardedFileCount();
   }
-  long long ts = 0, td = 0;
-  double speed = 0;
-  int downloading = 0;
-  for (auto& sp : g.sessions) {
-    if (!sp->engine) continue;
-    ts += sp->engine->totalSize();
-    td += sp->engine->totalDone();
-    speed += sp->engine->totalSpeed();
-    for (size_t i = 0; i < sp->engine->fileCount(); ++i) {
-      SnapFile f = sp->engine->snapshot(i, 0);
-      if (!f.complete && !f.skipped && !f.canceled && !f.failed) ++downloading;
-    }
-  }
+  if (stat == g.summaryText) return;
+  g.summaryText = stat;
+  SetWindowTextW(g.hLblFiles, stat.c_str());
+}
 
-  // 只保留一行整体信息：速度 + 已完成/总大小 + 下载中/全部（进度条已移除）
-  std::wstring stat = L"整体速度 " + F(u::fmtSpeed(speed)) + L"   " + F(u::fmtBytes((double)td)) +
-                      L" / " + F(u::fmtBytes((double)ts)) + L"   下载中 " + std::to_wstring(downloading) +
-                      L" / 全部 " + std::to_wstring(nFiles);
-  int stopped = stoppedFileCount();
-  if (stopped > 0) stat += L"   已停止 " + std::to_wstring(stopped);
-  if (g.hLblFiles) SetWindowTextW(g.hLblFiles, stat.c_str());
-
+static void refreshProgress() {
+  updateSummaryLine();
   syncFiles();
   if (g.selFile >= 0) syncChunks();
 }
@@ -1196,9 +1219,7 @@ static void stopSelectedFile(bool discard) {
   }
   if (!s->engine->requestStopFile(local, discard)) return;
   lg::warn(std::string(discard ? "取消: " : "停止: ") + sf.name);
-  syncFiles();
-  syncChunks();
-  updateFileButtons();  // 停下来的那一行马上让 1400 变成“继续”
+  refreshProgress();  // 行、分块页、按钮、整体信息（“已停止 N”）全都跟着变
 }
 
 // 只继续选中的那一个文件（会话还在跑就直接塞回队列，已结束就把 run() 再跑一遍）
@@ -1209,10 +1230,26 @@ static void resumeSelectedFile() {
   Session* s = locateFile((size_t)idx, &local);
   if (!s || !s->engine) return;
   if (!s->engine->requeueStoppedFile(local)) {
-    // requeueJobLocked 会拒：分块还没退出 / 还在下载中 / 已完成 / 断点已删除
-    lg::warn("这个文件现在不能继续：要么分块还没退出（稍等一两秒再点一次），要么已在下载中/已完成/断点已删除");
+    // requeueJobLocked 会拒：分块还没退出 / 还在下载中 / 已完成 / 断点已删除。
+    // 最常见的是 --max-time（或刚点过“停止”）之后：那一行已经显示“已停止”、按钮也写“继续”，
+    // 可分块还在中断中（nRunning > 0）。这种值得自动补一次，用户不用自己再点一遍
+    SnapFile sf = s->engine->snapshot(local, 0);
+    bool stillWindingDown = !sf.complete && !sf.skipped && !s->engine->fileDiscarded(local) &&
+                            (sf.canceled || sf.failed || sf.running > 0);
+    if (stillWindingDown && g.resumeRetryUsed < 4) {
+      ++g.resumeRetryUsed;
+      g.resumeRetrySel = idx;
+      SetTimer(g.hMain, kTimerResumeRetry, 700, nullptr);
+      lg::info("这个文件还没完全停下来（分块正在中断），0.7 秒后自动再试一次“继续”");
+      return;
+    }
+    lg::warn("这个文件现在不能继续：要么已在下载中/已完成/断点已删除，要么分块还没退出（稍等一两秒再点一次）");
+    g.resumeRetrySel = -1;
+    g.resumeRetryUsed = 0;
     return;
   }
+  g.resumeRetrySel = -1;
+  g.resumeRetryUsed = 0;
   if (!s->running) {
     s->cancel.store(false);
     s->done = false;
@@ -1220,9 +1257,7 @@ static void resumeSelectedFile() {
     setRunningUi(true);
     s->worker = std::thread(resumeWorkerLoop, s);
   }
-  syncFiles();
-  syncChunks();
-  updateFileButtons();
+  refreshProgress();  // 行不变、分块页回来、整体信息里的“已停止 N”减掉
 }
 
 // 右键文件行：停止 / 继续 / 取消（每个文件单独控制）。传进来的是列表行号，可能是“正在解析”的占位行
@@ -1947,15 +1982,32 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_TIMER:
+      if (wp == kTimerResumeRetry) {
+        // 之前那次“继续”点早了：现在再试一次（用户换了选中行就不管了）
+        KillTimer(h, kTimerResumeRetry);
+        if (g.resumeRetrySel >= 0 && g.selFile == g.resumeRetrySel) resumeSelectedFile();
+        else {
+          g.resumeRetrySel = -1;
+          g.resumeRetryUsed = 0;
+        }
+        return 0;
+      }
       if (wp == kTimerRefresh) {
         pumpLog();
-        // 还在解析（只有占位行）时也要刷界面；没在下载时只同步一次 1400 的文字/灰显
+        // 还在解析（只有占位行）时也要刷界面；没在下载时也要跟上按钮文字/灰显，
+        // 并且“已停止 N”或有文件的断点刚被删掉时，重写整体信息那一行 + 刷列表（状态列要变“已取消”）
         if (anyRunning() || pendingSessionCount() > 0) refreshProgress();
-        else updateFileButtons();
+        else if (stoppedFileCount() != g.summaryStopped || discardedFileCount() != g.summaryDiscarded)
+          refreshProgress();
+        else
+          updateFileButtons();
       }
       return 0;
     case WM_APP_FILES:
+      // 引擎解析出新文件：列表和整体信息那一行必须在同一拍更新，
+      // 否则会出现“下面那行已经在下载（1400 都亮了）、上面还写着状态见下方列表”
       syncFiles();
+      updateSummaryLine();
       return 0;
     case WM_APP_DONE:
       onDone((uint64_t)wp, (int)lp);
@@ -2060,6 +2112,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       for (auto& sp : g.sessions)
         if (sp->worker.joinable()) sp->worker.join();
       KillTimer(h, kTimerRefresh);
+      KillTimer(h, kTimerResumeRetry);
       DestroyWindow(h);
       return 0;
     }

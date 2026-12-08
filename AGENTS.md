@@ -144,6 +144,18 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   `selectedFileStalled()` 决定调 `resumeSelectedFile()` 还是 `stopSelectedFile(false)`。
   `canCancel` = 选中行且不是完成/跳过/已 `discarded`；`canResume` = `canCancel && (sf.canceled || sf.failed)`
   （断点还在就能续传）；所以“已停止”的行既能“继续”也能“取消”删断点。
+  **“已停止”的行点“取消”必须真的删掉断点**：`Engine::requestStopFile()` 开头不能因为
+  `f.cancelRequested` 已置位就 `return false`（用户报的 bug：按钮是亮的、确认框也弹了，但什么都没发生）；
+  删 `.part/.state` 走 `Engine::discardBreakpoint()`（幂等：重复调用不会重复删/重复记日志），
+  `finishFiles()` 也用同一个函数。停下的文件往往 `run()` 已经结束、`finishFiles()` 不会再跑，
+  所以没有分块在写（`f.nRunning == 0`）时要**当场**删；有分块还在写就别硬删（Windows 删不掉正被打开写的文件），
+  等 worker 退出后由 `finishFiles()` 收尾。**顺序**：一进函数就要把 `f.discardOnCancel = true` 置上，
+  再判断 `nRunning`（以前只在“还没停止”的分支里赋值，`--max-time` 刚触发就去点“取消”时
+  `finishFiles()` 看到的是 `false`，于是写下 `已停止，保留断点可续传`、断点没删 —— 实测踩过）。
+  `saveStateAll()` 会跳过 `discarded` 的文件，`.state` 不会被写回来。
+  删掉之后状态列变 `已取消`（`fileStatusText()` 读 `sf.discarded`），1400/1401 一起灰显；
+  延迟删除是在引擎线程完成的，界面空闲那一拍要靠 `Engine::discardedFiles()`（`discardedFileCount()`）
+  发现变化，再去 `refreshProgress()`，否则状态列还写着“已停止”。
   **右键菜单的“继续下载”必须用同一套判定**：以前写成 `canceled = sf.canceled || fileDiscarded(local)` 再
   `canResume = !canceled && ...`，结果“已停止”的行自己把“继续”灰掉了（用户报的 bug），要靠 `discarded`
   而不是 `canceled` 判断断点是否已删。
@@ -172,6 +184,22 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   （`running_` 计数就是靠它区分 live/idle，`idle()` 决定排队方式）。汇总行（1028）末尾追加 `   已停止 N`；
   `stoppedFileCount()` 只用于汇总行。用过“取消”的文件 `discarded`，不会被重新排队（断点已删）。
   `requeueJobLocked()` 在 `nRunning > 0`（分块还没退出）时会拒绝续传，日志要提示“稍等再点一次”。
+  **但界面上那一行在分块还没退出的时候就已经是“已停止”了**（`--max-time` 到点当场置位），于是 1400
+  会提前亮成 `继续`，用户点一下被拒绝 —— 实测踩过（`-ResumeTest` 抓到 4 项 FAIL）。现在
+  `resumeSelectedFile()` 在这种“还没完全停下来”（`canceled||failed||running>0` 且断点还在）时自动重试：
+  `SetTimer(kTimerResumeRetry=3, 700ms)`，`g.resumeRetryUsed` 上限 4 次，`g.resumeRetrySel` 记的是当时的
+  文件序号（用户换了选中行就放弃重试），WM_TIMER 里单独分支处理、`WM_CLOSE` 要 `KillTimer`。
+  别把重试写成同步循环/sleep（会把 UI 线程卡住）。
+- **列表与汇总行必须同一拍更新**：引擎解析出新文件时 `workerLoop` 会 `PostMessage(WM_APP_FILES)`，
+  那个分支不能只调 `syncFiles()`，要紧接着 `updateSummaryLine()`，否则会出现下面已经在下载
+  （1400 都亮了、分块页都建好了）而上面还写着 `已添加 N 个任务，状态见下方列表` 的半拍状态
+  （`test-gui.ps1` 的 `解析那一拍（列表里只有占位行）1400 不亮` 就是抓这个的）。
+- **汇总行那一行统一由 `updateSummaryLine()` 生成**（`refreshProgress()` 调它；文字缓存在 `g.summaryText`，
+  没变就不 `SetWindowTextW`，免得 250ms 定时器把那一行刷得闪）。`WM_TIMER` 里“没有下载在跑”的那一拍只调
+  `updateFileButtons()`，但 `stoppedFileCount() != g.summaryStopped` 时要补一次 `updateSummaryLine()`：
+  否则给“已停止”的行点了“取消”，`已停止 N` 会一直挂在屏幕上（实测踩过，`-StopCancelTest` 有断言）。
+  `stopSelectedFile()` / `resumeSelectedFile()` 收尾直接调 `refreshProgress()`（它包含 `syncFiles()` →
+  `updateFileButtons()`），别只调 `syncFiles()` + `syncChunks()`，那样汇总行不会立刻变。
 - 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；单文件停止用 `FileJob::cancelRequested`，
   会话停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。`Engine::jobs_` 会被解析线程追加、界面同时读快照，
   所以容器由 `jobsMu_` 保护（读写都要拿锁，`Jobs` 里的 `FileJob` 本身指针稳定）。
@@ -238,8 +266,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 通过
+2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 通过
    （GUI 用例含：停止退出码 130 → 续传 → sha256 正确；停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；
+   `-StopCancelTest` 验证**已经停止的行也能“取消”**（进程还活着时断点就消失、1400/1401 灰显、汇总行的 `已停止 N` 减掉）；
    多文件左侧行数与右侧 Tab 页数一致；停止后 1400 按钮文字变 `继续`、点一下在同一行上接着下、断点还在、
    可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下；`-ResolveRowTest` 验证解析期间左侧有
    “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1）。

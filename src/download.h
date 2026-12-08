@@ -121,6 +121,8 @@ class Engine {
   int runningFiles() const;
   // 被“停止”且断点还在的文件数（>0 就表示可以用“继续”接着传）
   int stoppedFiles() const;
+  // 被“取消”并且断点已经删掉的文件数（界面用它决定那一行显示“已取消”，也用来发现状态变了）
+  int discardedFiles() const;
 
   void requestCancel();
   // 停止/取消单个文件；discard=true 删除 .part/.state（取消），false 保留断点（停止）
@@ -156,6 +158,9 @@ class Engine {
   void pushChunksLocked(std::vector<std::pair<int, FileJob*>>& jobs);
   void workerLoop();
   bool downloadChunk(FileJob& f, size_t ci, int srcIdx, std::string* err);
+  // 删掉某个文件的 .part/.state 并标记 discarded（已 discarded 则什么都不做）；
+  // 只在该文件没有分块还在写的时候调用，否则 Windows 会拒绝删除打开中的文件
+  void discardBreakpoint(FileJob& f);
   void finishFiles();
   bool verifyFile(FileJob& f, std::string* err);
   int pickSource(FileJob& f, size_t ci) const;

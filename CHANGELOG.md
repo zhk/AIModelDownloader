@@ -40,27 +40,68 @@
   clang 的 `-o build_clang\amdl.exe` 会指到 `build_clang\build_clang\`，`rc` 报 `RC1109`、
   链接报 `LNK1104`；现在把 `-OutDir` 先解析成绝对路径。
 
+### 修复
+
+- **“已经停止”的文件点“取消”没反应**（按钮是亮的，点了确认之后什么都没发生）：
+  - `Engine::requestStopFile()` 开头写的是 `if (f.cancelRequested) return false`，
+    所以已经停下的文件（用户点过 `停止`、`--max-time` 到点、失败）再点 `取消` 会被直接挡回去；
+  - 而且删 `.part/.state` 原来只写在 `finishFiles()`（`run()` 收尾时）里 —— 会话已经结束时它不会再跑，
+    断点就永远留在那儿（于是这种文件只能 `继续`，`取消` 删不掉）。
+  现在：已停止的文件收到 `discard` 时**当场**删掉 `.part/.state`、标记 `discarded` 并写
+  `已取消并删除断点: <文件>`；还在下载的文件照旧由 `finishFiles()` 收尾删除（两条路径共用新的
+  `Engine::discardBreakpoint()`，幂等，不会重复删或重复记日志）；有分块还没退出（`nRunning > 0`）时
+  不硬删（Windows 删不掉正被打开写的文件），等 worker 停下来再删。删掉之后状态列变 `已取消`、
+  `停止/继续`(1400) 与 `取消`(1401) 一起灰显、汇总行的 `已停止 N` 减一，`saveStateAll()` 也不会把 `.state` 写回来。
+- 顺带修掉这条路径上的竞态（第一版补丁自己引入的，`-StopCancelTest` 抓到）：点“取消”时如果分块还在中断
+  （`--max-time` 刚触发就去点，很常见），`discardOnCancel` 以前只在“还没停止”的分支里赋值，结果
+  `finishFiles()` 看到的是 `false`，反而写下 `已停止，保留断点可续传`，断点没删。现在一进函数就把
+  `discardOnCancel` 置位，再看 `nRunning` 决定当场删还是交给 `finishFiles()`。
+- 删掉断点之后**整体信息那一行仍写着 `已停止 1`**：那一行只在有下载在跑（或还有解析中的任务）时才被 250ms
+  定时器重写，空闲的那一拍只刷按钮。现在汇总行统一由新的 `updateSummaryLine()` 生成（文字带缓存，
+  没变不 `SetWindowTextW`），空闲拍里 `stoppedFileCount()` 一变就重写；`stopSelectedFile()` /
+  `resumeSelectedFile()` 收尾也改成直接调 `refreshProgress()`，停止/取消/继续之后计数立刻对上。
+- **“继续”点早了会彻底没反应**（`-ResumeTest` 抓到，`--max-time` 到点后立刻点最常见）：那一行已经显示
+  `已停止`、1400 也已经写 `继续` 并且可点，但此时该文件的分块还在中断中（`nRunning > 0`），
+  `requeueJobLocked()` 直接拒绝，界面上只留下一句“稍等一两秒再点一次”，用户得自己再点一遍。
+  现在 `resumeSelectedFile()` 遇到这种“还没完全停下来”的情况会**自动重试**（0.7 秒后再试，最多 4 次，
+  换了选中行就放弃），日志写 `这个文件还没完全停下来（分块正在中断），0.7 秒后自动再试一次“继续”`；
+  重试用尽或确实不能续传（已在下载 / 已完成 / 断点已删）才回到原来的警告。
+- **列表已经出现文件行、可整体信息那一行还写着 `已添加 N 个任务，状态见下方列表`**（同一拍里两边不一致，
+  持续 250ms）：引擎解析出新文件时 `WM_APP_FILES` 只调了 `syncFiles()`，汇总行要等下一次定时刷新才更新。
+  现在 `WM_APP_FILES` 里 `syncFiles()` 之后马上 `updateSummaryLine()`，列表、Tab、1400 的灰显与那一行同步变化。
+- `test-gui.ps1` 新增 `-StopCancelTest`：用 `--max-time` 制造“已停止”的行，断言 `取消` 可用、
+  **进程还活着时**（`run()` 早已结束）断点就被删掉、两个按钮一起灰显、日志有 `已取消并删除断点`、
+  退出码 130、关窗后 `.state` 没有被写回来。
+
 ### 实测（本轮）
 
-三种编译都过（MSVC / clang / CMake）。`test-cli.ps1` 退出码 `0`（46 项 `[通过]`）；
-`test-gui.ps1 -PerFileTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 退出码 `0`
-（**共 45 项检查，0 项不符合期望**）。
+三种编译都过（MSVC / clang / CMake），两套自测全绿：`test-cli.ps1 -ResumeTest` 退出码 `0`（`全部用例通过`）；
+`test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 退出码 `0`
+（**共 55 项检查，0 项不符合期望**）。
 
-- 主窗口控件：`Button x 6`（浏览 / 打开目录 / 最近… / `+ 添加下载任务` / 停止 / 取消）、`Edit x 2`、
-  `Static x 3`、`SysListView32 x 1`、`SysHeader32 x 1`、`SysTabControl32 x 1`，**没有 1505**；
-  未下载时 1400 文字 `停止` 且灰显。
+- 编译产物：MSVC `build\amdlg.exe` 783 360 字节（`ProductVersion 1.2.0.0`，无 warning）；
+  `build.ps1 -Clang -OutDir build_clang` → `amdl.exe` 1 039 872 / `amdlg.exe` 1 077 760 字节；
+  CMake → `build_cmake\Release\amdl.exe` 723 456 / `amdlg.exe` 784 384 字节。
+- `-StopCancelTest`（本轮新增，10 项子断言全 OK）：`--max-time` 停在 `已停止` 那一行后，`取消`(1401) 可用、
+  汇总行写 `已停止 1`；点【是】之后 `.part/.state` 在**进程还活着时**就消失，1400 回到 `停止` 且与 1401 一起灰显，
+  汇总行的 `已停止` 减掉，日志有 `已取消并删除断点: model.onnx`，退出码 `130`，关窗后 `.state` 没被写回来。
+- `-ResumeTest`：`--max-time 6` 停在 `154 MB / 418 MB`（汇总行 `已停止 1`、1400 文字 `[继续]` 可用）→
+  点一下汇总行变回 `下载中 1 / 全部 1`、1400 回到 `[停止]`、左侧仍是那一行、断点还在、
+  日志 `准备继续: model.onnx（已完成 x/105 块）`；第二次停止后 1400 又变 `[继续]`，退出码 `130`。
+  点早了（分块还在中断）也能续上：日志 `这个文件还没完全停下来（分块正在中断），0.7 秒后自动再试一次“继续”`。
 - 主流程：点 1400 停止 → 退出码 `130`、`.part/.state` 保留；再次启动续传 → 退出码 `0`，
   418 MB `model.onnx` 的 sha256 = `92b66126e73e6667ef701c253d0a6be8e6709bb6a03436de226b4f64ff3cbf35`。
-- `-ResumeTest`：`--max-time 6` 停在 `22/105` 块 → 1400 文字 `[继续]` 可用、汇总行 `已停止 1`；
-  点一下汇总行变回 `下载中 1`、1400 回到 `[停止]`、行没重建、日志 `准备继续: model.onnx（已完成 22/105 块）`；
-  第二次停止后 1400 又变 `[继续]`，退出码 130、断点还在。
 - `-PerFileTest`：停止 → 130 且断点在；取消（脚本点【是】）→ 130 且 `.part/.state` 都没了。
 - `-MultiTabTest`：左侧 6 行 = 右侧 6 个 Tab。
 - `-HashSkipTest`：改名后带 `#sha256` 再跑 → 退出码 0、日志 `按填写的 sha256 比对` +
   `跳过下载，已硬链接本地同样的文件 renamed.json（tokenizer.json）`、无 `.part`、复用出 7 031 645 字节。
 - `-ResolveRowTest`：不存在的写法 → 解析期间左侧 `LVM_GETITEMCOUNT(1017)=1`、汇总行始终是
   `已添加 1 个任务，状态见下方列表`（从不出现“正在解析”）、退出码 `1`、那一行留在列表里。
-- 汇总：`共 45 项检查，0 项不符合期望`，脚本退出码 `0`。
+- `test-cli.ps1 -ResumeTest`：`tokenizer.json` `c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539`、
+  `merges.txt` `599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3`；`--max-time 4` 中断 →
+  退出码 `130` 且 `.part/.state` 都在 → 续传退出码 `0` 且 `model.onnx` sha256 与基线一致；
+  台账跳过 / `#sha256` / `--no-hash-skip` / 自定义站点 / `--list` / `--info` 全部 `[通过]`。
+- 汇总：`共 55 项检查，0 项不符合期望`，脚本退出码 `0`。
 
 ## [1.2.0] - 2026-12-08
 

@@ -6,6 +6,7 @@
 #       -PerFileTest  按文件停止与取消   -MultiTabTest  多文件时左侧行数 = 右侧 Tab 页数
 #       -ResumeTest   停止后选中那一行，[停止]按钮(1400)会变成[继续]，点一下接着传（不用重新添加任务）
 #       -HashSkipTest 写法带 #sha256：GUI 也认，本地已有（改过名也一样）就不再下载
+#       -StopCancelTest 已经停止（--max-time 到点）的文件也能“取消”：断点当场删掉、按钮变灰
 # 解析中的任务会在左侧模型列表里占一行（正在解析…），整体信息那一行不再显示解析状态
 param(
   [string]$Exe = '',
@@ -17,6 +18,7 @@ param(
   [string]$Spec = 'Xenova/bert-base-uncased/onnx/model.onnx',
   [switch]$InspectOnly,
   [switch]$PerFileTest,
+  [switch]$StopCancelTest,
   [switch]$MultiTabTest,
   [switch]$ResumeTest,
   [switch]$HashSkipTest,
@@ -91,6 +93,21 @@ function Summary-And-Exit {
   Write-Host "共 $(@($script:results).Count) 项检查，$bad 项不符合期望"
   if ($bad -gt 0) { exit 1 }
   exit 0
+}
+
+# 取消下载会弹“确认取消”（MB_YESNO，默认按钮在“否”）：自动化里必须点【是】，否则进程不会退出
+function Answer-Confirm([string]$title) {
+  $deadline = (Get-Date).AddSeconds(6)
+  $dlg = [IntPtr]::Zero
+  while ((Get-Date) -lt $deadline) {
+    $dlg = [W]::FindWindowW('#32770', $title)
+    if ($dlg -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 200
+  }
+  if ($dlg -eq [IntPtr]::Zero) { Write-Host "!! 未找到确认对话框: $title"; return $false }
+  [W]::PostMessageW($dlg, 0x0111, [IntPtr]6, [IntPtr]::Zero) | Out-Null   # WM_COMMAND IDYES
+  "  已确认对话框：$title"
+  return $true
 }
 
 Add-Type -AssemblyName System.Drawing
@@ -373,20 +390,6 @@ if ($PerFileTest) {
   if (Test-Path $cliExe) { & $cliExe --init --config $pfCfg -o $pf -c 4 -t 8 -s hf,hf-mirror,modelscope | Out-Null }
   $fileName = ($spec -split '/')[-1]
 
-  function Answer-Confirm([string]$title) {
-    # 取消下载会弹“确认取消”对话框（MB_YESNO），自动化里必须点【是】，否则进程不会退出
-    $deadline = (Get-Date).AddSeconds(6)
-    $dlg = [IntPtr]::Zero
-    while ((Get-Date) -lt $deadline) {
-      $dlg = [W]::FindWindowW('#32770', $title)
-      if ($dlg -ne [IntPtr]::Zero) { break }
-      Start-Sleep -Milliseconds 200
-    }
-    if ($dlg -eq [IntPtr]::Zero) { Write-Host "!! 未找到确认对话框: $title"; return }
-    [W]::PostMessageW($dlg, 0x0111, [IntPtr]6, [IntPtr]::Zero) | Out-Null   # WM_COMMAND IDYES
-    "  已确认对话框：$title"
-  }
-
   function Wait-LogThenClick([System.Diagnostics.Process]$proc, [string]$outDir, [int]$btnId, [string]$confirmTitle = '') {
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline -and -not $proc.HasExited) {
@@ -517,6 +520,79 @@ if ($ResumeTest) {
   Check ($p6.ExitCode -eq 130) '续传：关闭时退出码 130（有文件被停止）'
   Check ($partAfter -and $stateAfter) '续传：关窗后断点仍在（下次启动还能接着下）'
   Get-Content "$rz\download.log" -Encoding UTF8 | Select-Object -Last 12 | ForEach-Object { "    $_" }
+}
+if ($StopCancelTest) {
+  Write-Host '=== 8b) 已经“停止”的文件也要能“取消”：断点当场删掉、按钮变灰 ==='
+  $sc = Join-Path $Tmp 'stopcancel'
+  Remove-Item $sc -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path $sc | Out-Null
+  $scCfg = Join-Path $sc 'sc.ini'
+  $cliExe5 = Join-Path (Split-Path $Exe) 'amdl.exe'
+  if (Test-Path $cliExe5) { & $cliExe5 --init --config $scCfg -o $sc -c 4 -t 6 -s hf,hf-mirror | Out-Null }
+  $scFile = ($Spec -split '/')[-1]
+  # --max-time 到点引擎自己停（效果等同用户点“停止”），窗口留在界面上，这时才能对“已停止”的行点“取消”
+  $p7 = Start-Process -FilePath $Exe -ArgumentList @($Spec, '--config', $scCfg, '--autostart', '--max-time', '5') -PassThru
+  $end7 = (Get-Date).AddSeconds(60)
+  $ids7 = @{}
+  $stoppedRow = $false
+  while ((Get-Date) -lt $end7 -and -not $p7.HasExited) {
+    Start-Sleep -Milliseconds 700
+    $ids7 = @{}
+    foreach ($k in (Get-Kids $p7.MainWindowHandle)) { if ($k.Id -gt 0) { $ids7[$k.Id] = $k.H } }
+    if ($ids7.ContainsKey(1400) -and [W]::IsWindowEnabled($ids7[1400]) -and [W]::Txt($ids7[1400]) -eq '继续') { $stoppedRow = $true; break }
+  }
+  $cancelOn = if ($ids7.ContainsKey(1401)) { [W]::IsWindowEnabled($ids7[1401]) } else { $false }
+  $sum7 = if ($ids7.ContainsKey(1028)) { [W]::Txt($ids7[1028]) } else { '(无汇总行)' }
+  $partBefore = Test-Path "$sc\$scFile.part"
+  $stateBefore = Test-Path "$sc\$scFile.state"
+  "  停止之后（1400=[继续]）: 1401 取消可用=$cancelOn (期望 True)  断点 part=$partBefore state=$stateBefore (期望 True True)"
+  "  汇总行: $sum7   (期望含 已停止 1)"
+  Check $stoppedRow '已停止：1400 文字为[继续] 且可用（选中停下的那一行）'
+  Check $cancelOn '已停止的行：1401 取消可用（断点还在就能取消）'
+  Check ($partBefore -and $stateBefore) '已停止的行：取消之前 .part/.state 还在'
+  Check ($sum7 -match '已停止 1') '已停止的行：汇总行写“已停止 1”'
+
+  if (-not ($stoppedRow -and $cancelOn)) { Write-Host '!! “已停止 + 取消可用”不成立，跳过点取消之后的检查' }
+  else {
+    # 关键：这时文件已经“停止”（--max-time 到点），点“取消”必须能把断点删掉——
+    # 要么当场删（没有分块在写），要么由引擎等分块退出后删，但一定是在进程还活着的时候
+    [W]::Click($p7.MainWindowHandle, 1401)
+    Answer-Confirm '确认取消'
+    $end8 = (Get-Date).AddSeconds(12)
+    $goneWhileAlive = $false
+    while ((Get-Date) -lt $end8) {
+      Start-Sleep -Milliseconds 400
+      if (-not (Test-Path "$sc\$scFile.part") -and -not (Test-Path "$sc\$scFile.state")) { $goneWhileAlive = -not $p7.HasExited; break }
+      if ($p7.HasExited) { break }
+    }
+    $aliveNote = if ($p7.HasExited) { '进程已退出' } else { '进程还活着' }
+    "  点[取消]并确认之后（$aliveNote）: part=$((Test-Path "$sc\$scFile.part")) state=$((Test-Path "$sc\$scFile.state"))  (期望 False False，而且要在进程退出之前就删掉)"
+    Check $goneWhileAlive '已停止的行点“取消”：进程还在时断点就被删掉（不是等 run() 收尾）'
+    Start-Sleep -Milliseconds 1500  # 界面 250ms 一拍；延迟删除时要等它把状态列/按钮/汇总行刷过来
+    $lg7 = if (Test-Path "$sc\download.log") { Get-Content "$sc\download.log" -Encoding UTF8 -Raw } else { '' }
+    $deferred = $lg7 -match '有分块还没退出，等它们停下来再删断点'
+    "  删除路径: 延迟删除（当时还有分块没退出）=$deferred  日志有[已取消并删除断点]=$($lg7 -match '已取消并删除断点')"
+    $ids7 = @{}
+    foreach ($k in (Get-Kids $p7.MainWindowHandle)) { if ($k.Id -gt 0) { $ids7[$k.Id] = $k.H } }
+    $b1400 = if ($ids7.ContainsKey(1400)) { [W]::Txt($ids7[1400]) } else { '(无按钮)' }
+    $on1400 = if ($ids7.ContainsKey(1400)) { [W]::IsWindowEnabled($ids7[1400]) } else { $true }
+    $on1401 = if ($ids7.ContainsKey(1401)) { [W]::IsWindowEnabled($ids7[1401]) } else { $true }
+    $sum8 = if ($ids7.ContainsKey(1028)) { [W]::Txt($ids7[1028]) } else { '(无汇总行)' }
+    "  取消之后: 1400=[$b1400] 可用=$on1400  1401 可用=$on1401 (期望两个都 False：断点已删，只能重新添加任务)"
+    "  汇总行: $sum8   (期望不含 已停止)"
+    Check ((-not $on1400) -and (-not $on1401)) '已取消的行：1400/1401 都灰显（1400 文字回到停止，且不能点）'
+    Check ($sum8 -notmatch '已停止') '已取消的行：汇总行不再写“已停止”'
+    $lg7 = if (Test-Path "$sc\download.log") { Get-Content "$sc\download.log" -Encoding UTF8 -Raw } else { '' }
+    Check ($lg7 -match '已取消并删除断点') '日志有[已取消并删除断点]'
+  }
+  if (-not $p7.HasExited) {
+    [W]::PostMessageW($p7.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
+    if (-not $p7.WaitForExit(60000)) { Stop-Process -Id $p7.Id -Force }
+  }
+  "  退出码=$($p7.ExitCode)  关闭后 part=$((Test-Path "$sc\$scFile.part")) state=$((Test-Path "$sc\$scFile.state")) (期望 130 / False False)"
+  Check ($p7.ExitCode -eq 130) '已停止后取消：退出码 130'
+  Check (-not (Test-Path "$sc\$scFile.part") -and -not (Test-Path "$sc\$scFile.state")) '已停止后取消：关窗之后断点也没有（saveStateAll 不会把 .state 写回来）'
+  Get-Content "$sc\download.log" -Encoding UTF8 | Select-Object -Last 12 | ForEach-Object { "    $_" }
 }
 if ($MultiTabTest) {
   Write-Host '=== 9) 多文件：左侧行数与右侧 Tab 页数一致 ==='

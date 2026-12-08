@@ -157,25 +157,47 @@ bool Engine::requestStopFile(size_t idx, bool discard) {
     fp = jobs_[idx].get();
   }
   FileJob& f = *fp;
-  if (f.skipped || f.complete.load() || f.cancelRequested.load()) return false;
-  f.cancelRequested.store(true);
-  f.discardOnCancel = discard;
-  f.canceledByUser.store(true);
-  {
-    // 把还没开始的任务从队列摘掉；已经在下载的块由 HTTP cancel 中断
-    std::lock_guard<std::mutex> lk(qMu_);
-    for (auto it = q_.begin(); it != q_.end();) {
-      if (it->file == (int)idx) {
-        it = q_.erase(it);
-        --remaining_;
-      } else {
-        ++it;
+  if (f.skipped || f.complete.load() || f.discarded.load()) return false;
+  // 已经停下的文件（点过“停止”、失败、或 --max-time 到点）也允许“取消”：断点还在就能删掉。
+  // 这时 run() 可能早就结束了，finishFiles() 不会再跑，所以能当场删就当场删
+  bool stopped = f.cancelRequested.load() || f.canceledByUser.load();
+  if (stopped && !discard) return false;  // 再点一次“停止”没意义（按钮此时显示的是“继续”）
+  if (discard) f.discardOnCancel = true;  // 延迟删除时（下面 nRunning > 0）要靠 finishFiles() 收尾删
+  if (!stopped) {
+    f.cancelRequested.store(true);
+    f.canceledByUser.store(true);
+    {
+      // 把还没开始的任务从队列摘掉；已经在下载的块由 HTTP cancel 中断
+      std::lock_guard<std::mutex> lk(qMu_);
+      for (auto it = q_.begin(); it != q_.end();) {
+        if (it->file == (int)idx) {
+          it = q_.erase(it);
+          --remaining_;
+        } else {
+          ++it;
+        }
       }
     }
+    qCv_.notify_all();
+    lg::warn(f.res.fileName() + (discard ? " 已请求取消（将删除断点）" : " 已请求停止（保留断点）"));
   }
-  qCv_.notify_all();
-  lg::warn(f.res.fileName() + (discard ? " 已请求取消（将删除断点）" : " 已请求停止（保留断点）"));
+  if (discard) {
+    if (f.nRunning.load() > 0)
+      lg::info(f.res.fileName() + " 有分块还没退出，等它们停下来再删断点");
+    else
+      discardBreakpoint(f);
+  }
   return true;
+}
+
+// 删断点 + 标记 discarded。只在没有分块写这个文件时调用（finishFiles 里在 worker join 之后）。
+void Engine::discardBreakpoint(FileJob& f) {
+  if (f.discarded.load()) return;
+  f.discardOnCancel = true;
+  DeleteFileW(u::utf8ToWide(f.partPath).c_str());
+  DeleteFileW(u::utf8ToWide(f.statePath).c_str());
+  f.discarded.store(true);
+  lg::warn("已取消并删除断点: " + f.res.fileName());
 }
 
 // ---------------------------------------------------------------- sha256 台账
@@ -1013,10 +1035,8 @@ void Engine::finishFiles() {
     if (f.cancelRequested.load()) {
       f.canceledByUser.store(true);
       if (f.discardOnCancel) {
-        DeleteFileW(u::utf8ToWide(f.partPath).c_str());
-        DeleteFileW(u::utf8ToWide(f.statePath).c_str());
-        f.discarded.store(true);
-        lg::warn("已取消并删除断点: " + f.res.fileName());
+        // 界面线程可能已经当场删过了（那时 run() 可能已经结束），discardBreakpoint 不会重复删/重复记日志
+        discardBreakpoint(f);
       } else {
         saveState(f);
         lg::warn("已停止，保留断点可续传: " + f.res.fileName());
@@ -1170,6 +1190,14 @@ int Engine::stoppedFiles() const {
     if (j->complete.load() || j->skipped || j->discarded.load()) continue;
     if (j->canceledByUser.load() || j->cancelRequested.load()) ++n;
   }
+  return n;
+}
+
+int Engine::discardedFiles() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  int n = 0;
+  for (auto& j : jobs_)
+    if (j->discarded.load()) ++n;
   return n;
 }
 
