@@ -143,6 +143,8 @@ Engine::~Engine() {}
 
 void Engine::cancelAllJobs() {
   cancel_.store(true);
+  // jobs_ 会被解析线程追加（vector 可能重分配），读它必须拿锁；调用方此时不持有任何锁
+  std::lock_guard<std::mutex> lk(jobsMu_);
   for (auto& j : jobs_) j->cancelRequested.store(true);
   qCv_.notify_all();
 }
@@ -179,6 +181,8 @@ bool Engine::requestStopFile(size_t idx, bool discard) {
       }
     }
     qCv_.notify_all();
+    if (!discard) saveState(f);  // 断点立刻落地：界面上这一行已经变“已停止”，
+                                 // 这时 .part/.state 就都在（以前要等 5 秒一次的定时存盘）
     lg::warn(f.res.fileName() + (discard ? " 已请求取消（将删除断点）" : " 已请求停止（保留断点）"));
   }
   if (discard) {
@@ -462,6 +466,10 @@ void Engine::pushChunksLocked(std::vector<std::pair<int, FileJob*>>& jobs) {
 // 会话已结束就等调用方再跑一次 run()，还在跑（同会话里别的文件在下）就立即塞回队列。
 int Engine::requeueStoppedFiles() {
   const bool live = running_.load() > 0;
+  // run() 还在跑但监视循环已经收摊（stopWorkers_ 置位）：这时候排队没人消费，而 requeueJobLocked
+  // 又会把“已停止”的标志清掉 —— 那一行既不显示已停止也不会下载，直接卡住。所以拒绝，
+  // 让调用方等 run() 结束（界面记下意图，WM_APP_DONE 里自动补上这次继续）
+  if (live && !queueAccepting()) return 0;
   std::vector<std::pair<int, FileJob*>> again;  // (jobs_ 下标, 文件)，FileJob 指针稳定
   std::lock_guard<std::mutex> lk(jobsMu_);
   for (size_t fi = 0; fi < jobs_.size(); ++fi)
@@ -473,6 +481,7 @@ int Engine::requeueStoppedFiles() {
 // 只继续某一个文件（右键菜单用）
 bool Engine::requeueStoppedFile(size_t idx) {
   const bool live = running_.load() > 0;
+  if (live && !queueAccepting()) return false;  // 同上：收尾中，等 run() 结束后再排
   std::vector<std::pair<int, FileJob*>> again;
   std::lock_guard<std::mutex> lk(jobsMu_);
   if (idx >= jobs_.size()) return false;
@@ -480,6 +489,12 @@ bool Engine::requeueStoppedFile(size_t idx) {
   again.push_back({(int)idx, jobs_[idx].get()});
   if (live) pushChunksLocked(again);
   return true;
+}
+
+// run() 在跑并且监视循环还没收摊；只有这时往 q_ 里塞分块才有人消费
+bool Engine::queueAccepting() const {
+  std::lock_guard<std::mutex> lk(qMu_);
+  return running_.load() > 0 && !stopWorkers_;
 }
 
 bool Engine::fileDiscarded(size_t idx) const {
@@ -707,7 +722,14 @@ void Engine::saveState(FileJob& f) {
 }
 
 void Engine::saveStateAll() {
-  for (auto& j : jobs_) {
+  // 解析线程可能正在追加 jobs_ → 先取快照再逐个存盘（存盘本身是 IO，别拿着 jobsMu_ 做）
+  std::vector<FileJob*> fps;
+  {
+    std::lock_guard<std::mutex> lk(jobsMu_);
+    fps.reserve(jobs_.size());
+    for (auto& j : jobs_) fps.push_back(j.get());
+  }
+  for (FileJob* j : fps) {
     // 用户点了“取消选中”的文件不能再把 .state 写回来
     if (j->skipped || j->complete || j->discarded || (j->discardOnCancel && j->cancelRequested)) continue;
     saveState(*j);
@@ -735,9 +757,17 @@ int Engine::pickSourceLocked(FileJob& f, size_t ci) {
 }
 
 void Engine::queueAll() {
+  // jobs_ 会被解析线程中途追加（vector 可能重分配）→ 先在 jobsMu_ 下取一份指针快照，
+  // 放开 jobsMu_ 之后再拿 qMu_（顺序与 requeueStoppedFiles 一致：jobsMu_ → qMu_，不会反向）
+  std::vector<FileJob*> fps;
+  {
+    std::lock_guard<std::mutex> jl(jobsMu_);
+    fps.reserve(jobs_.size());
+    for (auto& j : jobs_) fps.push_back(j.get());
+  }
   std::lock_guard<std::mutex> lk(qMu_);
-  for (size_t fi = 0; fi < jobs_.size(); ++fi) {
-    FileJob& f = *jobs_[fi];
+  for (size_t fi = 0; fi < fps.size(); ++fi) {
+    FileJob& f = *fps[fi];  // fi 就是 jobs_ 下标（jobs_ 只追加，不删除），worker 那边按它取回
     if (f.skipped || f.failedFlag) continue;
     std::lock_guard<std::mutex> fl(f.mu);
     for (size_t ci = 0; ci < f.chunks.size(); ++ci) {
@@ -796,6 +826,7 @@ bool Engine::downloadChunk(FileJob& f, size_t ci, int srcIdx, std::string* err) 
   rq.url = s.url;
   rq.decompress = false;
   rq.cancel = &f.cancelRequested;  // 全局停止会同步置位所有文件；这里支持单文件停止/取消
+                                   // （读循环每读完一小块查一次；连接卡住时最多等 receiveTimeoutMs）
   if (useRange) {
     rq.rangeStart = start;
     rq.rangeEnd = end;
@@ -876,8 +907,15 @@ void Engine::workerLoop() {
       t = q_.front();
       q_.pop_front();
     }
-    if (t.file < 0 || t.file >= (int)jobs_.size()) continue;
-    FileJob& f = *jobs_[(size_t)t.file];
+    FileJob* fp = nullptr;
+    {
+      // jobs_ 会被解析线程追加（vector 可能重分配）→ 读它要拿锁；FileJob 对象本身指针稳定
+      std::lock_guard<std::mutex> lk(jobsMu_);
+      if (t.file < 0 || t.file >= (int)jobs_.size()) continue;
+      fp = jobs_[(size_t)t.file].get();
+    }
+    if (!fp) continue;
+    FileJob& f = *fp;
     if (f.cancelRequested.load()) {
       // 与 requestStopFile 的清队列存在竞争：任务已出队时在这里补扣计数
       std::lock_guard<std::mutex> lk(qMu_);
@@ -980,10 +1018,7 @@ int Engine::run(const std::atomic<bool>* cancelRequested) {
   queueAll();
   if (remaining_ <= 0) {
     finishFiles();
-    int bad = 0;
-    for (auto& j : jobs_)
-      if (j->failedFlag) ++bad;
-    return bad ? 1 : 0;
+    return failedFiles() ? 1 : 0;
   }
 
   int nw = st_.threads;
@@ -1002,10 +1037,13 @@ int Engine::run(const std::atomic<bool>* cancelRequested) {
       if (cancelRequested && cancelRequested->load()) {
         lg::info("收到取消请求，正在停止…");
         cancelAllJobs();
+        saveStateAll();  // 立刻把已完成分块写进 .state：界面上这一行已经变“已停止”，
+                         // 崩了/强杀也不丢这段进度（以前要等 worker 收摊，慢站点上是好几秒）
       }
       if (deadline && u::nowMs() >= deadline) {
         lg::warn("已达到 --max-time 时限，停止（分块进度已保存，可续传）");
         cancelAllJobs();
+        saveStateAll();  // 同上
       }
       if (u::nowMs() - lastSave > 5000) {
         saveStateAll();
@@ -1022,14 +1060,18 @@ int Engine::run(const std::atomic<bool>* cancelRequested) {
   saveStateAll();
 
   if (cancel_.load() || hasCanceledFiles()) return 130;
-  int bad = 0;
-  for (auto& j : jobs_)
-    if (j->failedFlag) ++bad;
-  return bad ? 1 : 0;
+  return failedFiles() ? 1 : 0;
 }
 
 void Engine::finishFiles() {
-  for (auto& j : jobs_) {
+  // 同样先取 jobs_ 快照：解析线程可能还在往里加文件（收尾时加进来的这次不处理）
+  std::vector<FileJob*> fps;
+  {
+    std::lock_guard<std::mutex> jl(jobsMu_);
+    fps.reserve(jobs_.size());
+    for (auto& j : jobs_) fps.push_back(j.get());
+  }
+  for (FileJob* j : fps) {
     FileJob& f = *j;
     if (f.skipped || f.complete) continue;
     if (f.cancelRequested.load()) {
@@ -1190,6 +1232,14 @@ int Engine::stoppedFiles() const {
     if (j->complete.load() || j->skipped || j->discarded.load()) continue;
     if (j->canceledByUser.load() || j->cancelRequested.load()) ++n;
   }
+  return n;
+}
+
+int Engine::failedFiles() const {
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  int n = 0;
+  for (auto& j : jobs_)
+    if (j->failedFlag.load()) ++n;
   return n;
 }
 

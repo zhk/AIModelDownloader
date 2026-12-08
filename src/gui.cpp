@@ -152,6 +152,11 @@ struct App {
   int summaryDiscarded = -1;  // 上一次统计到的“断点已被删掉”的会话数，同上（延迟删除时靠它发现变化）
   int resumeRetryUsed = 0;   // 这一次点“继续”已经自动重试过几次（分块还没退出时）
   int resumeRetrySel = -1;   // 重试对应的文件序号；用户换了选中行就放弃重试
+  // 点“继续”时任务正在收尾（--max-time 到点 / 刚点过停止，监视循环已收摊）：
+  // 记下会话与文件，run() 一结束（WM_APP_DONE）自动补上那次继续，用户不用再点一遍
+  uint64_t resumePendSess = 0;
+  size_t resumePendLocal = (size_t)-1;
+  bool resumePendAll = false;  // true = 继续该会话里所有停止过的文件（菜单“继续”按下的）
   HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
   HWND hSettings = nullptr;
   std::vector<std::unique_ptr<Session>> sessions;
@@ -1165,16 +1170,29 @@ static void resumeWorkerLoop(Session* s) {
 // “继续”：把停止过（或有失败项）的文件重新排队。会话已结束就重新跑 run()，
 // 还在跑（同会话里别的文件在下）就直接塞回当前队列
 static void resumeStoppedSessions() {
-  int started = 0, requeued = 0, files = 0;
+  int started = 0, requeued = 0, files = 0, pending = 0;
   for (auto& sp : g.sessions) {
     Session* s = sp.get();
     if (!s->engine) continue;
-    if (s->running) {
+    if (s->engine->queueAccepting()) {
+      // 会话还在正常下载（同会话还有别的文件在下）：立即塞回当前队列
       int q = s->engine->requeueStoppedFiles();
       if (q > 0) {
         files += q;
         ++requeued;
       }
+      continue;
+    }
+    if (s->running) {
+      // 正在收尾（--max-time 到点、或刚点过“停止”）：这时候队列已经收摊，塞进去没人消费，
+      // 而且会把“已停止”的标志清掉，那一行就既不再显示已停止也没人下载。记下意图，
+      // run() 一结束（WM_APP_DONE）自动继续
+      if (s->engine->stoppedFiles() == 0) continue;
+      g.resumePendSess = s->id;
+      g.resumePendLocal = (size_t)-1;
+      g.resumePendAll = true;
+      ++pending;
+      lg::info("任务正在收尾（分块正在中断），收尾完成后自动继续");
       continue;
     }
     if (!sessionNeedsResume(s)) continue;
@@ -1187,7 +1205,7 @@ static void resumeStoppedSessions() {
     files += q;
     s->worker = std::thread(resumeWorkerLoop, s);
   }
-  if (started == 0 && requeued == 0) {
+  if (started == 0 && requeued == 0 && pending == 0) {
     lg::warn("没有可继续的文件：要么还在下载中，要么都已经下完，要么断点已删除（需重新添加任务）");
     if (!g.exitWhenDone)
       MessageBoxW(g.hMain,
@@ -1196,10 +1214,33 @@ static void resumeStoppedSessions() {
                   L"继续下载", MB_OK | MB_ICONINFORMATION);
     return;
   }
-  lg::info("继续 " + std::to_string(started + requeued) + " 个任务里的 " + std::to_string(files) +
-           " 个文件（按断点续传）");
+  if (started + requeued > 0)
+    lg::info("继续 " + std::to_string(started + requeued) + " 个任务里的 " + std::to_string(files) +
+             " 个文件（按断点续传）");
   refreshProgress();
   pumpLog();
+}
+
+// 会话停下来之后把断点重新排队，并把 run() 再跑一遍（列表里的行不变，进度接着涨）。
+// local == (size_t)-1 表示“这个会话里所有停止过的文件”
+static bool startSessionResume(Session* s, size_t local) {
+  if (!s || !s->engine || s->running) return false;
+  int q = local == (size_t)-1 ? s->engine->requeueStoppedFiles()
+                              : (s->engine->requeueStoppedFile(local) ? 1 : 0);
+  if (q <= 0) return false;
+  s->cancel.store(false);
+  s->done = false;
+  s->running = true;
+  setRunningUi(true);
+  s->worker = std::thread(resumeWorkerLoop, s);
+  return true;
+}
+
+// 丢掉“等收尾完成后自动继续”的意图（用户又点了停止/取消，或者已经补上了）
+static void clearResumePending() {
+  g.resumePendSess = 0;
+  g.resumePendLocal = (size_t)-1;
+  g.resumePendAll = false;
 }
 
 // 只操作文件列表中选中的那一项；停止保留断点，取消删除断点
@@ -1218,29 +1259,41 @@ static void stopSelectedFile(bool discard) {
     if (MessageBoxW(g.hMain, msg.c_str(), L"确认取消", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
   }
   if (!s->engine->requestStopFile(local, discard)) return;
+  // 这一行刚记下过“等收尾完成后自动继续”，现在用户又要停/取消它：把那个意图丢掉
+  if (g.resumePendSess == s->id && (g.resumePendAll || g.resumePendLocal == local)) clearResumePending();
   lg::warn(std::string(discard ? "取消: " : "停止: ") + sf.name);
   refreshProgress();  // 行、分块页、按钮、整体信息（“已停止 N”）全都跟着变
 }
 
-// 只继续选中的那一个文件（会话还在跑就直接塞回队列，已结束就把 run() 再跑一遍）
+// 只继续选中的那一个文件。三种情况分开处理：
+//   1) 队列还在正常收任务（同会话还有别的文件在下）→ 直接把断点塞回当前队列
+//   2) 任务正在收尾（--max-time 到点 / 刚点过“停止”，监视循环已收摊）→ 记下意图，等 run()
+//      结束的 WM_APP_DONE 自动继续；这时候往队列里塞东西没人消费，还会把标志清掉，
+//      结果那一行既不显示“已停止”也没人下载（以前踩过这个坑）
+//   3) 会话已经完全停下来 → 重新排队 + 再跑一遍 run()
 static void resumeSelectedFile() {
   int idx = g.selFile;
   if (idx < 0 || (size_t)idx >= totalFileCount()) return;
   size_t local = 0;
   Session* s = locateFile((size_t)idx, &local);
   if (!s || !s->engine) return;
-  if (!s->engine->requeueStoppedFile(local)) {
-    // requeueJobLocked 会拒：分块还没退出 / 还在下载中 / 已完成 / 断点已删除。
-    // 最常见的是 --max-time（或刚点过“停止”）之后：那一行已经显示“已停止”、按钮也写“继续”，
-    // 可分块还在中断中（nRunning > 0）。这种值得自动补一次，用户不用自己再点一遍
+  if (s->engine->queueAccepting()) {
+    if (s->engine->requeueStoppedFile(local)) {
+      g.resumeRetrySel = -1;
+      g.resumeRetryUsed = 0;
+      refreshProgress();  // 行不变、分块页回来、整体信息里的“已停止 N”减掉
+      return;
+    }
+    // requeueJobLocked 会拒：分块还在中断中（nRunning > 0）。连接卡住时这一步可能要十几秒，
+    // 所以不限定几次而是继续重试到约 80 秒；这期间用户随时可以改点别的行（换行就放弃重试）
     SnapFile sf = s->engine->snapshot(local, 0);
     bool stillWindingDown = !sf.complete && !sf.skipped && !s->engine->fileDiscarded(local) &&
                             (sf.canceled || sf.failed || sf.running > 0);
-    if (stillWindingDown && g.resumeRetryUsed < 4) {
+    if (stillWindingDown && g.resumeRetryUsed < 120) {
+      if (g.resumeRetryUsed == 0) lg::info("这个文件的分块还在中断中，会自动接着试“继续”");
       ++g.resumeRetryUsed;
       g.resumeRetrySel = idx;
       SetTimer(g.hMain, kTimerResumeRetry, 700, nullptr);
-      lg::info("这个文件还没完全停下来（分块正在中断），0.7 秒后自动再试一次“继续”");
       return;
     }
     lg::warn("这个文件现在不能继续：要么已在下载中/已完成/断点已删除，要么分块还没退出（稍等一两秒再点一次）");
@@ -1248,16 +1301,19 @@ static void resumeSelectedFile() {
     g.resumeRetryUsed = 0;
     return;
   }
+  if (s->running) {
+    g.resumePendSess = s->id;
+    g.resumePendLocal = local;
+    lg::info("任务正在收尾（分块正在中断），收尾完成后自动继续这一项");
+    return;
+  }
+  if (!startSessionResume(s, local)) {
+    lg::warn("这个文件现在不能继续：要么已在下载中/已完成，要么断点已删除（要重下请重新添加任务）");
+    return;
+  }
   g.resumeRetrySel = -1;
   g.resumeRetryUsed = 0;
-  if (!s->running) {
-    s->cancel.store(false);
-    s->done = false;
-    s->running = true;
-    setRunningUi(true);
-    s->worker = std::thread(resumeWorkerLoop, s);
-  }
-  refreshProgress();  // 行不变、分块页回来、整体信息里的“已停止 N”减掉
+  refreshProgress();
 }
 
 // 右键文件行：停止 / 继续 / 取消（每个文件单独控制）。传进来的是列表行号，可能是“正在解析”的占位行
@@ -1326,6 +1382,19 @@ static void onDone(uint64_t id, int rc) {
   }
 
   g.lastRc = rc ? rc : g.lastRc;
+  // 之前点“继续”的时候这个任务还在收尾（队列已收摊），当时只记下了意图；
+  // 现在 run() 真的结束了，补上那一次继续，用户不用再点一遍
+  if (g.resumePendSess == done->id) {
+    size_t local = g.resumePendLocal;
+    bool all = g.resumePendAll;
+    clearResumePending();
+    if (startSessionResume(done, all ? (size_t)-1 : local)) {
+      lg::info("收尾完成，已自动继续（按断点续传）");
+      refreshProgress();
+      pumpLog();
+      return;  // 还在下载，不能走下面“没有下载在跑就退出”的路
+    }
+  }
   refreshProgress();
   pumpLog();
   if (g.exitWhenDone && !anyRunning()) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
@@ -2273,7 +2342,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
   }
 
   HWND h = CreateWindowExW(0, wc.lpszClassName, L"AI 模型多站点分块下载器",
-                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, Sc(1025),
+                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, Sc(1075),
                            Sc(740), nullptr, nullptr, mod, nullptr);
   if (!h) return 1;
   g.hMain = h;

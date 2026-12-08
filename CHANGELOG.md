@@ -26,6 +26,7 @@
   `lParam` 不变，选中、停止/取消、分块 Tab 会全部错位（实测踩过：列表有行但 1400 一直灰显、分块页为 0）。
 - “状态”列加宽到 78（放得下 `正在解析…` / `完成+校验`），`文件` 列相应吸收剩余宽度；250ms 定时刷新
   在没有下载在跑时也会同步一次 1400 的文字与灰显。
+- 主窗口初始宽度 **1025 → 1075 px** @100% DPI（多给 50px：左侧六列 + 右侧分块列表不再那么挤）。
 - `test-gui.ps1`：控件表把 1505 标为已停用、必需控件去掉它（有则报“不该再有 1505”）；`-ResumeTest`
   改成断言 **1400 的文字在 `停止` / `继续` 之间切换**（下载中 `[停止]` 可用、停止后 `[继续]` 可用、
   点一下继续、再停一次还能继续）；新增 `-ResolveRowTest`（用一个不存在的仓库写法，确定性验证解析期间
@@ -60,12 +61,30 @@
   定时器重写，空闲的那一拍只刷按钮。现在汇总行统一由新的 `updateSummaryLine()` 生成（文字带缓存，
   没变不 `SetWindowTextW`），空闲拍里 `stoppedFileCount()` 一变就重写；`stopSelectedFile()` /
   `resumeSelectedFile()` 收尾也改成直接调 `refreshProgress()`，停止/取消/继续之后计数立刻对上。
-- **“继续”点早了会彻底没反应**（`-ResumeTest` 抓到，`--max-time` 到点后立刻点最常见）：那一行已经显示
-  `已停止`、1400 也已经写 `继续` 并且可点，但此时该文件的分块还在中断中（`nRunning > 0`），
-  `requeueJobLocked()` 直接拒绝，界面上只留下一句“稍等一两秒再点一次”，用户得自己再点一遍。
-  现在 `resumeSelectedFile()` 遇到这种“还没完全停下来”的情况会**自动重试**（0.7 秒后再试，最多 4 次，
-  换了选中行就放弃），日志写 `这个文件还没完全停下来（分块正在中断），0.7 秒后自动再试一次“继续”`；
-  重试用尽或确实不能续传（已在下载 / 已完成 / 断点已删）才回到原来的警告。
+- **“继续”点早了会彻底没反应**（`-ResumeTest` 抓到 4 项 FAIL）：`--max-time` 到点或点过“停止”之后，那一行
+  已经显示 `已停止`、1400 也已经写 `继续` 并且可点，但引擎此时正在收尾（分块 worker 还没退出，
+  实测 418 MB / `-c 4` / 6 线程要 **4~9 秒**：WinHTTP 的同步读取没有中断在途请求的 API，只能在两次
+  读取之间查 cancel）。这一拍上原来的做法要么被 `requeueJobLocked()`（`nRunning > 0`）拒绝、
+  只留一句“稍等一两秒再点一次”，要么更糟：**队列已经收摊（`stopWorkers_` 置位）时排队其实没人消费**，
+  可 `requeueJobLocked()` 已经把“已停止”的标志清掉了 —— 那一行既不显示 `已停止` 也不会下载，
+  “继续”按钮还灰掉，等于卡死。
+  现在按 `Engine::queueAccepting()`（`running_ > 0 && !stopWorkers_`）分成三种情况：队列还在收任务 →
+  塞回当前队列，被拒时按 0.7 秒**一路重试**（上限约 80 秒，换了选中行就放弃）；会话已经完全停下来 →
+  重新排队 + 再跑一遍 `run()`；**run() 还在跑但已经收摊 → 只做记录**（新的 `g.resumePendSess/Local/All`），
+  `run()` 结束的 `WM_APP_DONE` 里由新的 `startSessionResume()` 自动补上那次继续，日志写
+  `任务正在收尾（分块正在中断），收尾完成后自动继续这一项` → `收尾完成，已自动继续（按断点续传）`。
+  对应的 `requeueStoppedFile()/requeueStoppedFiles()` 在收摊期间直接返回 false/0（不再清标志）；
+  用户中途点 `停止`/`取消` 会 `clearResumePending()`，免得断点都删了的文件被自动续传复活。
+- **停止之后 `.state` 可能还没写出来**（`-StopCancelTest` 抓到，`--max-time 5` 这种“第一次存盘之前就被停止”
+  的 shortest 路径最容易踩）：`.state` 原来只有 5 秒一次的定时存盘，界面那一行已经显示 `已停止`
+  并且 1400 亮成 `继续`，可断点文件要等收尾（实测 4~9 秒）才出现 —— 这时点“取消”删不到 `.state`，
+  这时候进程被杀还会白下几秒。现在 `requestStopFile()`（非 discard）与 `run()` 里
+  `--max-time` / 全局取消那两处都**立刻补一次 `saveStateAll()`**，停止那一拍 `.part/.state` 就都在。
+- `Engine::cancelAllJobs()`、worker 取任务（`workerLoop`）、`queueAll()` / `saveStateAll()` / `finishFiles()`
+  以前**不拿 `jobsMu_` 就读 `jobs_`**：解析线程中途 `addFile()` 会让 vector 重分配，撞上就是野指针
+  （`--max-time` 撞上“添加下载任务”很容易触发）。现在都先在 `jobsMu_` 下取一份 `FileJob*` 快照再放手
+  （`FileJob` 对象本身指针稳定；锁顺序统一 `jobsMu_ → qMu_ → f.mu`，不会反向）。
+  `run()` 里统计失败文件数的两处循环也换成新的 `Engine::failedFiles()`（它拿锁）。
 - **列表已经出现文件行、可整体信息那一行还写着 `已添加 N 个任务，状态见下方列表`**（同一拍里两边不一致，
   持续 250ms）：引擎解析出新文件时 `WM_APP_FILES` 只调了 `syncFiles()`，汇总行要等下一次定时刷新才更新。
   现在 `WM_APP_FILES` 里 `syncFiles()` 之后马上 `updateSummaryLine()`，列表、Tab、1400 的灰显与那一行同步变化。
@@ -75,20 +94,25 @@
 
 ### 实测（本轮）
 
-三种编译都过（MSVC / clang / CMake），两套自测全绿：`test-cli.ps1 -ResumeTest` 退出码 `0`（`全部用例通过`）；
-`test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 退出码 `0`
-（**共 55 项检查，0 项不符合期望**）。
+三种编译都过（MSVC / clang / CMake），两套自测全绿：`test-cli.ps1` 与 `test-cli.ps1 -ResumeTest` 退出码都是 `0`
+（`全部用例通过`）；`test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest`
+退出码 `0`（**共 55 项检查，0 项不符合期望**）。
 
-- 编译产物：MSVC `build\amdlg.exe` 783 360 字节（`ProductVersion 1.2.0.0`，无 warning）；
-  `build.ps1 -Clang -OutDir build_clang` → `amdl.exe` 1 039 872 / `amdlg.exe` 1 077 760 字节；
-  CMake → `build_cmake\Release\amdl.exe` 723 456 / `amdlg.exe` 784 384 字节。
-- `-StopCancelTest`（本轮新增，10 项子断言全 OK）：`--max-time` 停在 `已停止` 那一行后，`取消`(1401) 可用、
-  汇总行写 `已停止 1`；点【是】之后 `.part/.state` 在**进程还活着时**就消失，1400 回到 `停止` 且与 1401 一起灰显，
-  汇总行的 `已停止` 减掉，日志有 `已取消并删除断点: model.onnx`，退出码 `130`，关窗后 `.state` 没被写回来。
-- `-ResumeTest`：`--max-time 6` 停在 `154 MB / 418 MB`（汇总行 `已停止 1`、1400 文字 `[继续]` 可用）→
-  点一下汇总行变回 `下载中 1 / 全部 1`、1400 回到 `[停止]`、左侧仍是那一行、断点还在、
-  日志 `准备继续: model.onnx（已完成 x/105 块）`；第二次停止后 1400 又变 `[继续]`，退出码 `130`。
-  点早了（分块还在中断）也能续上：日志 `这个文件还没完全停下来（分块正在中断），0.7 秒后自动再试一次“继续”`。
+- 编译产物（都无 warning）：MSVC `build\amdl.exe` 720 896 / `build\amdlg.exe` 779 264 字节
+  （`ProductName AIModelDownloader`、`ProductVersion 1.2.0.0`）；
+  `build.ps1 -Clang -OutDir build_clang` → `amdl.exe` 923 136 / `amdlg.exe` 958 464 字节；
+  CMake → `build_cmake\Release\amdl.exe` 721 408 / `amdlg.exe` 780 288 字节。
+- `-StopCancelTest`（10 项子断言全 OK）：`--max-time 5` 停在 `10.85 MB / 418 MB` 那一拍 **`.part` 与 `.state`
+  就已经都在**（改成停止时补一次存盘之后）；`取消`(1401) 可用、汇总行写 `已停止 1`；点【是】之后
+  进程还活着时 `part=False state=False`（走“延迟删除”，当时还有分块没退出），日志有
+  `已取消并删除断点: model.onnx`，1400 回到 `停止` 且与 1401 一起灰显、汇总行的 `已停止` 减掉，
+  退出码 `130`，关窗后 `.state` 没被写回来。
+- `-ResumeTest`（10 项子断言全 OK）：`--max-time 6` 停在 `11.85 MB / 418 MB`（汇总行末尾 `已停止 1`、
+  1400 文字 `[继续]` 且可用）→ 点一下汇总行变回 `下载中 1 / 全部 1`、1400 回到 `[停止]`、左侧仍是那一行
+  （`LVM_GETITEMCOUNT=1`）、`.part/.state` 还在；第二次停止后 1400 又变 `[继续]`，关窗退出码 `130`、断点仍在。
+  **点早了也能自动续上**（本轮实测时间线）：`22:33:19 已达到 --max-time 时限` + 同一秒
+  `任务正在收尾（分块正在中断），收尾完成后自动继续这一项` → `22:33:22 已停止，保留断点可续传: model.onnx`
+  → 同秒 `准备继续: model.onnx（已完成 2/105 块）` + `收尾完成，已自动继续（按断点续传）`，全程不用人再点一遍。
 - 主流程：点 1400 停止 → 退出码 `130`、`.part/.state` 保留；再次启动续传 → 退出码 `0`，
   418 MB `model.onnx` 的 sha256 = `92b66126e73e6667ef701c253d0a6be8e6709bb6a03436de226b4f64ff3cbf35`。
 - `-PerFileTest`：停止 → 130 且断点在；取消（脚本点【是】）→ 130 且 `.part/.state` 都没了。
@@ -102,6 +126,9 @@
   退出码 `130` 且 `.part/.state` 都在 → 续传退出码 `0` 且 `model.onnx` sha256 与基线一致；
   台账跳过 / `#sha256` / `--no-hash-skip` / 自定义站点 / `--list` / `--info` 全部 `[通过]`。
 - 汇总：`共 55 项检查，0 项不符合期望`，脚本退出码 `0`。
+- 界面截图按 **1075 × 740** 的新窗口重拍：`docs\gui-screenshot.png`（下载中，1075×740）、
+  `docs\gui-settings.png`、`docs\gui-multi.png`（6 个文件 / 6 个 Tab）；默认宽度下左侧 6 列
+  （文件 / 状态 / 进度 / 速度 / 剩余 / 分块）不出横向滚动条。
 
 ## [1.2.0] - 2026-12-08
 

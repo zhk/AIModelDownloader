@@ -121,6 +121,8 @@ class Engine {
   int runningFiles() const;
   // 被“停止”且断点还在的文件数（>0 就表示可以用“继续”接着传）
   int stoppedFiles() const;
+  // 带失败标记的文件数（run() 用它决定退出码，界面用它做提示）
+  int failedFiles() const;
   // 被“取消”并且断点已经删掉的文件数（界面用它决定那一行显示“已取消”，也用来发现状态变了）
   int discardedFiles() const;
 
@@ -135,6 +137,9 @@ class Engine {
   bool requeueStoppedFile(size_t idx);
   // 该引擎当前没有 run() 在跑（可以继续排队）
   bool idle() const { return running_.load() == 0; }
+  // 队列还在正常收任务：run() 在跑、而且监视循环还没收摊（stopWorkers_ 置位后
+  // 再往里塞分块没人消费，这种“继续”会假装成功，界面会卡在下载中）
+  bool queueAccepting() const;
 
  private:
   struct Task {
@@ -197,7 +202,7 @@ class Engine {
   mutable std::mutex hashMu_;
   std::atomic<bool> ledgerReady_{false};
 
-  std::mutex qMu_;
+  mutable std::mutex qMu_;  // queueAccepting() 是 const，也要读 stopWorkers_
   std::condition_variable qCv_;
   std::deque<Task> q_;
   int remaining_ = 0;      // 未结束的分块任务数

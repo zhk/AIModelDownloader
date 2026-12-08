@@ -130,7 +130,7 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   右侧 `SysTabControl32` 每个文件一页，页内一个
   `SysListView32` 显示该文件的分块（**只列未完成的块**）；`rebuildTabs()` 在文件数变化时重建，`selectFile()` 双向同步左侧行与 Tab。
   Tab 直接顶格，上方不再有提示行。
-- 主窗口初始尺寸 `Sc(1025) x Sc(740)`，`WM_GETMINMAXINFO` 里最小宽 `Sc(720)`；
+- 主窗口初始尺寸 `Sc(1075) x Sc(740)`，`WM_GETMINMAXINFO` 里最小宽 `Sc(720)`；
   布局全部按客户区实时计算，改宽不需要动别处。列宽只有两处会自适应：左列表 `文件` 列（`layout()`）
   和分块列表 `错误` 列（`layoutChunkPanes()`）用 `LVM_SETCOLUMNWIDTH` 吸收剩余宽度，其余列固定。
   左列表 `状态` 列是 `Sc(78)`（要放得下 `正在解析…` / `完成+校验`），改它必须同步 `layout()` 里
@@ -178,18 +178,25 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - **“继续”不要另起一个新任务**（`IDM_RESUME`=2013 菜单 / 右键菜单用 `IDC_RESUME`=1505 作命令号，
   1505 已不做成控件、编号保留）：直接在原 `Session` 上重跑。
   `sessionNeedsResume()` 判定（会话不在跑 + `engine->idle()` + 有 `stoppedFiles()` / `cancelled()` / `lastRc==1`），
-  `resumeStoppedSessions()` 调 `Engine::requeueStoppedFiles()`：会话还在跑（同会话别的文件在下）就把分块塞回当前队列，
-  会话已结束则 `s->cancel=false` + 起 `resumeWorkerLoop()` 线程再跑一遍 `Engine::run()`。
+  `resumeStoppedSessions()` / `resumeSelectedFile()` 按 `Engine::queueAccepting()`（= `running_>0 && !stopWorkers_`）
+  分三种情况：① 队列还在正常收任务（同会话别的文件在下）→ 把分块塞回当前队列；② 会话已完全停下来 →
+  `s->cancel=false` + 起 `resumeWorkerLoop()` 线程再跑一遍 `Engine::run()`；③ **run() 还在跑但监视循环已收摊
+  （`stopWorkers_` 置位，即 `--max-time` 到点 / 点过“停止”的收尾期）→ ①②都不能做**：`requeueJobLocked()`
+  会把“已停止”的标志清掉，而塞回队列的分块没人消费，那一行既不显示“已停止”也没人下载（实测踩过，
+  菜单和按钮两条路都会中招）。所以 `requeueStoppedFile()/requeueStoppedFiles()` 在这种情况下直接返回
+  false/0，界面走情况 ③ 的“记下意图、等收尾”分支。
   `Engine::run()` 是可重入的：开头 `running_.fetch_add(1)` + RAII 归零，并清掉 `q_/remaining_/stopWorkers_/globalMeter_`
   （`running_` 计数就是靠它区分 live/idle，`idle()` 决定排队方式）。汇总行（1028）末尾追加 `   已停止 N`；
   `stoppedFileCount()` 只用于汇总行。用过“取消”的文件 `discarded`，不会被重新排队（断点已删）。
-  `requeueJobLocked()` 在 `nRunning > 0`（分块还没退出）时会拒绝续传，日志要提示“稍等再点一次”。
-  **但界面上那一行在分块还没退出的时候就已经是“已停止”了**（`--max-time` 到点当场置位），于是 1400
-  会提前亮成 `继续`，用户点一下被拒绝 —— 实测踩过（`-ResumeTest` 抓到 4 项 FAIL）。现在
-  `resumeSelectedFile()` 在这种“还没完全停下来”（`canceled||failed||running>0` 且断点还在）时自动重试：
-  `SetTimer(kTimerResumeRetry=3, 700ms)`，`g.resumeRetryUsed` 上限 4 次，`g.resumeRetrySel` 记的是当时的
-  文件序号（用户换了选中行就放弃重试），WM_TIMER 里单独分支处理、`WM_CLOSE` 要 `KillTimer`。
-  别把重试写成同步循环/sleep（会把 UI 线程卡住）。
+  **界面上那一行在分块还没退出时就已经是“已停止”**（`--max-time` 到点当场置位），所以 1400 会提前亮成
+  `继续`，点一下可能被 `requeueJobLocked()`（`nRunning > 0` 时拒绝）挡掉。实测 418MB + `-c 4` + 6 线程时
+  收尾要 4~9 秒（分块 worker 只有 WinHTTP 同步读取之间能查 cancel，没有中断在途请求的 API），
+  只重试 4 次 700ms 不够 —— `-ResumeTest` 抓到过 4 项 FAIL。现在两条兜底：情况 ① 用
+  `SetTimer(kTimerResumeRetry=3, 700ms)` 一路重试（`g.resumeRetryUsed` 上限 120 次≈80 秒，
+  `g.resumeRetrySel` 记当时的文件序号，用户换行就放弃，`WM_CLOSE` 要 `KillTimer`）；情况 ③ 记下
+  `g.resumePendSess/Local/All`，等 `WM_APP_DONE`（run() 真的结束）由 `startSessionResume()` 自动补上那次
+  “继续”，日志写“收尾完成，已自动继续”。用户中途点“停止/取消”必须 `clearResumePending()`，
+  否则被取消（断点已删）的文件会被自动续传复活。别把重试写成同步循环/sleep（会把 UI 线程卡住）。
 - **列表与汇总行必须同一拍更新**：引擎解析出新文件时 `workerLoop` 会 `PostMessage(WM_APP_FILES)`，
   那个分支不能只调 `syncFiles()`，要紧接着 `updateSummaryLine()`，否则会出现下面已经在下载
   （1400 都亮了、分块页都建好了）而上面还写着 `已添加 N 个任务，状态见下方列表` 的半拍状态
@@ -207,6 +214,9 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   reuseFromLedger`）绝不能再拿 `jobsMu_` —— `std::mutex` 非递归，会 `system_error` 死锁并让进程 fast-fail
   （退出码 `-1073740791`，日志只留下一行“开始”）。哈希表 `knownHash_` 用独立的 `hashMu_`，要读 `jobs_` 的
   辅助函数（`requeueJobLocked`/`pushChunksLocked`）名字里就带 `Locked`，表示调用方已持锁。
+  **任何要遍历 `jobs_` 的函数都要先在 `jobsMu_` 下取一份 `FileJob*` 快照再放手**（`cancelAllJobs` /
+  `workerLoop` 取任务 / `queueAll` / `saveStateAll` / `finishFiles` 都已这么写）——解析线程 `addFile()`
+  会让 vector 重分配，不拿锁就是野指针。锁顺序统一 `jobsMu_ → qMu_ → f.mu`，别反向。
 - 自动化模式（`--autostart` / `--exit-done`）**不允许弹模态框**（会把脚本卡死），需要报错就走日志 + 退出码。
 - 跨进程读取限制（写测试脚本时必须知道）：
   - 读不到：另一个进程的 **EDIT** 控件文本（`GetWindowTextW` 返回空）、`PBM_GETPOS`（恒 0）、UIA 找不到经典子控件。

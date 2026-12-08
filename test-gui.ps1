@@ -543,9 +543,21 @@ if ($StopCancelTest) {
   }
   $cancelOn = if ($ids7.ContainsKey(1401)) { [W]::IsWindowEnabled($ids7[1401]) } else { $false }
   $sum7 = if ($ids7.ContainsKey(1028)) { [W]::Txt($ids7[1028]) } else { '(无汇总行)' }
-  $partBefore = Test-Path "$sc\$scFile.part"
-  $stateBefore = Test-Path "$sc\$scFile.state"
+  # .state 是定时存盘（5 秒一次）+ 停止时补一次；`--max-time 5` 时停止那一刻可能刚好在两次存盘之间，
+  # 所以这里给断点文件最多 6 秒出现的时间，别把“写盘时序”当成行为错误
+  $partBefore = $false
+  $stateBefore = $false
+  $endSC = (Get-Date).AddSeconds(6)
+  while ((Get-Date) -lt $endSC) {
+    $partBefore = Test-Path "$sc\$scFile.part"
+    $stateBefore = Test-Path "$sc\$scFile.state"
+    if ($partBefore -and $stateBefore) { break }
+    Start-Sleep -Milliseconds 300
+  }
   "  停止之后（1400=[继续]）: 1401 取消可用=$cancelOn (期望 True)  断点 part=$partBefore state=$stateBefore (期望 True True)"
+  if (-not ($partBefore -and $stateBefore)) {  # 失败时把目录实际内容打出来，免得只能靠猜
+    "  目录 $sc 实际内容: " + ((Get-ChildItem $sc -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName.Substring($sc.Length + 1))($($_.Length))" }) -join '  ')
+  }
   "  汇总行: $sum7   (期望含 已停止 1)"
   Check $stoppedRow '已停止：1400 文字为[继续] 且可用（选中停下的那一行）'
   Check $cancelOn '已停止的行：1401 取消可用（断点还在就能取消）'
