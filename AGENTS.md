@@ -97,9 +97,10 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 ### 3.4 GUI 相关
 
-- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+、1500、1505；
+- **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+、1500；
   设置窗 1005~1009、1013/1014、1200~1204、1300+、1450/1451；任务对话框 1501~1504；菜单 2001~（2011 设置、2012 添加任务、2013 继续）；
-  1470 已停用但编号保留，1001/1010/1011/1012 是旧的模型框/开始/停止/清除，已移除但编号保留，1015/1016 是已移除的总进度条/状态栏）。
+  1470 已停用但编号保留，1505 也停用（原来的独立“继续”按钮，现在复用 1400）但编号保留、只当右键菜单命令号，
+  1001/1010/1011/1012 是旧的模型框/开始/停止/清除，已移除但编号保留，1015/1016 是已移除的总进度条/状态栏）。
   新增控件请**追加到枚举末尾**，不要插队，否则测试脚本的映射全部错位。
 - **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 先把已完成（`state==2`）的分块过滤掉，
   再按 **下载中 → 等待 → 失败** 排序（同状态内按分块号 `stable_sort`，行不会每帧乱跳），行数不变时用
@@ -132,21 +133,45 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - 主窗口初始尺寸 `Sc(1025) x Sc(740)`，`WM_GETMINMAXINFO` 里最小宽 `Sc(720)`；
   布局全部按客户区实时计算，改宽不需要动别处。列宽只有两处会自适应：左列表 `文件` 列（`layout()`）
   和分块列表 `错误` 列（`layoutChunkPanes()`）用 `LVM_SETCOLUMNWIDTH` 吸收剩余宽度，其余列固定。
+  左列表 `状态` 列是 `Sc(78)`（要放得下 `正在解析…` / `完成+校验`），改它必须同步 `layout()` 里
+  `文件` 列那条 `leftW - Sc(78 + 64 + 84 + 56 + 56) - Sc(20)` 的减法，否则 `文件` 列宽会算错。
 - 文件列表标题行右侧的 `停止`/`取消`（ID 1400/1401）调 `Engine::requestStopFile(idx, discard)`：停止保留
   `.part/.state`，取消先弹 `MB_YESNO | MB_DEFBUTTON2` 的“确认取消”框再删断点；只能影响选中的那一个文件，
   `saveStateAll()` 会跳过已取消删除的文件。右键行弹出同样的停止/继续/取消/定位菜单（`showFileMenu()`，`NM_RCLICK`）。
-  两个按钮由 `updateFileButtons()` 控制，**灰显规则是分开算的**：`canCancel` = 选中行且不是完成/跳过/已 discarded；
-  `canStop` = `canCancel` 且该行不是已停止/失败（正在下的才能停）；所以“已停止”的行仍可以“取消”删断点。
-  `LVN_ITEMCHANGED` 里选中变化立即刷新（不等 250ms 定时刷新），取消所有选中会把 `g.selFile` 置回 -1。
+  **1400 是一个按钮复用两种动作**（用户明确要求：不要再单独放“继续”按钮）：`updateFileButtons()` 按选中行
+  算 `canCancel` / `canResume` / `canStop = canCancel && !canResume`，`canResume` 为真时把按钮文字设成 `继续`
+  （走 `g.stopBtnText` 缓存，避免每帧 `SetWindowText`），`WM_COMMAND` 的 `IDC_STOP_FILE` 分支用
+  `selectedFileStalled()` 决定调 `resumeSelectedFile()` 还是 `stopSelectedFile(false)`。
+  `canCancel` = 选中行且不是完成/跳过/已 `discarded`；`canResume` = `canCancel && (sf.canceled || sf.failed)`
+  （断点还在就能续传）；所以“已停止”的行既能“继续”也能“取消”删断点。
+  **右键菜单的“继续下载”必须用同一套判定**：以前写成 `canceled = sf.canceled || fileDiscarded(local)` 再
+  `canResume = !canceled && ...`，结果“已停止”的行自己把“继续”灰掉了（用户报的 bug），要靠 `discarded`
+  而不是 `canceled` 判断断点是否已删。
+  `LVN_ITEMCHANGED` 里选中变化立即刷新（不等 250ms 定时刷新），取消所有选中会把 `g.selFile` 置回 -1；
+  250ms 定时器在没有下载在跑时也会调一次 `updateFileButtons()`，让 1400 的文字跟着选中行变。
   **自动化脚本点“取消”后必须回答这个确认框**（找 `#32770` 标题“确认取消”，`PostMessage WM_COMMAND` + `IDYES`=6），
   见 `test-gui.ps1` 的 `Answer-Confirm`。
-- **“继续”按钮（`IDC_RESUME`=1505 / `IDM_RESUME`=2013）不要另起一个新任务**：直接在原 `Session` 上重跑。
+- **左侧列表的行号 ≠ 全局文件序号**：`App::rows` 是 `RowRef{file, sess}` 数组（`file < 0` 表示这一行是
+  某个会话的“正在解析 / 解析失败 / 已取消”占位行，`sess` 是 `g.sessions` 下标），`buildRows()` 按会话顺序生成，
+  `rowForFile()` / `fileAtRow()` 互查；`lParam` 存文件序号（占位行 -1），`LVN_ITEMCHANGED` / `NM_DBLCLK` /
+  `showFileMenu(行号)` 都靠它。**行结构（不只是行数）变化时必须重建列表 + Tab**：`rowsEqual(g.rowsPrev, g.rows)`
+  判变化，重建时要同时清 `fileCache/fileFrac/fileKind`。踩过的坑：占位行换成文件行时**行数不变**，
+  只比行数会让 `lParam` 停在 -1，于是选中、停止/取消、分块 Tab 全失效（现象：列表有行但 1400 一直灰显、
+  分块列表 0 行、Tab 页没建出来）。
+- **解析状态写在列表里，不写在汇总行**：会话还没有文件行（`engine->fileCount()==0`）时 `isPendingSession()`
+  为真，左侧列表给它一行：文件列 = 写法本身（`taskLabel()`，去掉 `#sha256`，多个写法加 ` +N`），状态列 =
+  `正在解析…` / `解析失败` / `已取消`（`pendingStatusText()`），进度格用 `fileKind = 6`（淡蓝）画满格底条。
+  汇总行（1028）在没有文件时只写 `已添加 N 个任务，状态见下方列表`，**不要**再写“正在解析模型…”
+  （下载中途可以追加任务，那种写法会把正在下载的任务的信息盖掉）。
+- **“继续”不要另起一个新任务**（`IDM_RESUME`=2013 菜单 / 右键菜单用 `IDC_RESUME`=1505 作命令号，
+  1505 已不做成控件、编号保留）：直接在原 `Session` 上重跑。
   `sessionNeedsResume()` 判定（会话不在跑 + `engine->idle()` + 有 `stoppedFiles()` / `cancelled()` / `lastRc==1`），
   `resumeStoppedSessions()` 调 `Engine::requeueStoppedFiles()`：会话还在跑（同会话别的文件在下）就把分块塞回当前队列，
   会话已结束则 `s->cancel=false` + 起 `resumeWorkerLoop()` 线程再跑一遍 `Engine::run()`。
   `Engine::run()` 是可重入的：开头 `running_.fetch_add(1)` + RAII 归零，并清掉 `q_/remaining_/stopWorkers_/globalMeter_`
-  （`running_` 计数就是靠它区分 live/idle，`idle()` 决定排队方式）。`stoppedFileCount()>0` 时按钮文字是 `继续 (N)`，
-  否则灰显；汇总行（1028）末尾追加 `   已停止 N`。用过“取消”的文件 `discarded`，不会被重新排队（断点已删）。
+  （`running_` 计数就是靠它区分 live/idle，`idle()` 决定排队方式）。汇总行（1028）末尾追加 `   已停止 N`；
+  `stoppedFileCount()` 只用于汇总行。用过“取消”的文件 `discarded`，不会被重新排队（断点已删）。
+  `requeueJobLocked()` 在 `nRunning > 0`（分块还没退出）时会拒绝续传，日志要提示“稍等再点一次”。
 - 下载在 `std::thread` 里跑；UI 用 250ms `SetTimer` 调 `Engine::snapshot`；单文件停止用 `FileJob::cancelRequested`，
   会话停止用 `std::atomic<bool> cancel` + `Engine::requestCancel()`。`Engine::jobs_` 会被解析线程追加、界面同时读快照，
   所以容器由 `jobsMu_` 保护（读写都要拿锁，`Jobs` 里的 `FileJob` 本身指针稳定）。
@@ -205,15 +230,24 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   recordKnownHash/checkLocalSha256/reuseFromLedger/sidecarPathFor`），开关是 `Settings::hashSkip`（控制台 `--no-hash-skip`、
   设置窗 `IDC_OPT_HASHSKIP`=1204）。控制台专属选项（`--sha256`、`--list`）只加在 `main.cpp`，不必进 GUI 的 `CliOver`。
 - 任务级操作（例如“继续”）：菜单 `IDM_*` 与按钮 `IDC_*` 共用一个 `WM_COMMAND` 分支；跨会话聚合统计写在
-  `stoppedFileCount()/sessionNeedsResume()` 这类小函数里，界面灰显与汇总行都读它们。
+  `stoppedFileCount()/sessionNeedsResume()` 这类小函数里，界面灰显与汇总行都读它们。同一个按钮要按选中行
+  换动作/换文字时，文字变化写进缓存字段（`g.stopBtnText`）再 `SetWindowTextW`，别每帧重设。
+- 左侧列表要加“不是文件”的行（例如解析占位行）：只改 `buildRows()` 的生成规则，行↔文件映射、`lParam`、
+  `rowForFile()/fileAtRow()`、`rowsEqual()` 重建判定都已经在那儿，别再用“行号 == 文件序号”的假设。
 
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -MultiTabTest -ResumeTest -HashSkipTest` 通过（GUI 用例含：停止退出码 130 → 续传 → sha256 正确；
-   停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；多文件左侧行数与右侧 Tab 页数一致；
-   停止后点“继续”(1505) 能在同一行上接着下、断点还在、可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下）。
+2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 通过
+   （GUI 用例含：停止退出码 130 → 续传 → sha256 正确；停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；
+   多文件左侧行数与右侧 Tab 页数一致；停止后 1400 按钮文字变 `继续`、点一下在同一行上接着下、断点还在、
+   可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下；`-ResolveRowTest` 验证解析期间左侧有
+   “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1）。
    `.\test-cli.ps1 -ResumeTest` 另外验证 418MB 大文件的中断续传（网络极快时脚本会自动把 `--max-time` 压到 1 秒制造中断）。
+   `test-gui.ps1` 现在把每项检查记进 `Check`，末尾打印 `=== 结果汇总 ===`（`共 N 项检查，M 项不符合期望`），
+   **任何一项 FAIL 退出码就是 1**；别把断言写成只 `Write-Host !! …` 的软提示（日志一长就看不出来）。
+   主界面的“下载中”采样窗口给到 44 秒并在 `1400` 亮起 + 分块列表有条目后**立刻**去点停止
+   （站点列表 API 偶尔要十几秒才解析出来，采样窗口太短会误判成“没有可停止的文件”，实测踩过）。
 3. 改了行为就更新 `README.md`（用法/选项表）与 `CHANGELOG.md`；改了界面可更新 `docs\gui-screenshot.png`。
 4. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果），不要只说“应该可以”。
 5. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。

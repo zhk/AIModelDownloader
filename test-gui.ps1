@@ -4,8 +4,9 @@
 #       -Shot <png> -SettingsShot <png> -MultiShot <png>  主窗口 / 设置窗口 / 多文件列表截图
 #       -ChunkTailShot <png>  下载中把分块列表滚到末尾再截图（看末尾是等待/失败行，完成的不显示）
 #       -PerFileTest  按文件停止与取消   -MultiTabTest  多文件时左侧行数 = 右侧 Tab 页数
-#       -ResumeTest   停止后用[继续](1505) 从断点接着传（不用重新添加任务）
+#       -ResumeTest   停止后选中那一行，[停止]按钮(1400)会变成[继续]，点一下接着传（不用重新添加任务）
 #       -HashSkipTest 写法带 #sha256：GUI 也认，本地已有（改过名也一样）就不再下载
+# 解析中的任务会在左侧模型列表里占一行（正在解析…），整体信息那一行不再显示解析状态
 param(
   [string]$Exe = '',
   [string]$Tmp = '',
@@ -18,7 +19,8 @@ param(
   [switch]$PerFileTest,
   [switch]$MultiTabTest,
   [switch]$ResumeTest,
-  [switch]$HashSkipTest
+  [switch]$HashSkipTest,
+  [switch]$ResolveRowTest
 )
 $ErrorActionPreference = 'Stop'
 if ($Exe -eq '') { $Exe = Join-Path $PSScriptRoot 'build\amdlg.exe' }
@@ -58,8 +60,37 @@ public static class W {
 
 function Get-Kids([IntPtr]$hwnd) {
   $out = @()
+  if ($hwnd -eq [IntPtr]::Zero) { return $out }   # 窗口还没建出来时别去枚举（会枚举到桌面子窗口）
   foreach ($h in [W]::Kids($hwnd)) { $out += [pscustomobject]@{ H = $h; Cls = [W]::Cls($h); Id = [W]::GetDlgCtrlID($h); Text = [W]::Txt($h) } }
   return $out
+}
+
+# 等主窗口出现（启动慢/上一实例正在退出时会拿不到句柄，拿不到就往下跑只会得到一堆空控件）
+function Wait-MainHwnd([System.Diagnostics.Process]$pr, [int]$maxSec = 15) {
+  $end = (Get-Date).AddSeconds($maxSec)
+  while ((Get-Date) -lt $end) {
+    Start-Sleep -Milliseconds 400
+    if ($pr.HasExited) { return [IntPtr]::Zero }
+    $h = $pr.MainWindowHandle
+    if ($h -ne [IntPtr]::Zero) { return $h }
+  }
+  return [IntPtr]::Zero
+}
+
+# 每一项检查都记账：脚本末尾统一汇总并决定退出码（中途 Write-Host 的输出可能被重定向吞掉，
+# 靠这个汇总块才能确定地看到“哪几项没过”）
+$script:results = @()
+function Check([bool]$ok, [string]$what) {
+  $script:results += [pscustomobject]@{ Ok = [bool]$ok; What = $what }
+  if ($ok) { "    OK   $what" } else { Write-Host "    FAIL $what" }
+}
+function Summary-And-Exit {
+  Write-Host '=== 结果汇总（每项一行，FAIL 即不符合期望）==='
+  foreach ($r in $script:results) { if ($r.Ok) { "  OK   $($r.What)" } else { Write-Host "  FAIL $($r.What)" } }
+  $bad = @($script:results | Where-Object { -not $_.Ok }).Count
+  Write-Host "共 $(@($script:results).Count) 项检查，$bad 项不符合期望"
+  if ($bad -gt 0) { exit 1 }
+  exit 0
 }
 
 Add-Type -AssemblyName System.Drawing
@@ -103,11 +134,11 @@ $idMap = @{ 1001 = '模型输入框(已停用)'; 1002 = '下载目录'; 1003 = '
   1011 = '停止(已移除)'; 1012 = '清除列表(已移除)'; 1015 = '总进度条(已移除)'; 1016 = '状态栏(已移除)'; 1017 = '文件列表'; 1019 = '日志窗格';
   1028 = '汇总行(速度/大小/数量)';
   1100 = '最近目录'; 1200 = '断点续传'; 1201 = 'sha256校验'; 1202 = '按仓库建子目录'; 1203 = '覆盖已存在'; 1204 = 'sha256台账跳过重复';
-  1300 = '站点勾选'; 1400 = '停止'; 1401 = '取消'; 1402 = '文件详情Tab';
+  1300 = '站点勾选'; 1400 = '停止/继续（按选中行切换）'; 1401 = '取消'; 1402 = '文件详情Tab';
   1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消';
-  1500 = '添加下载任务'; 1501 = '任务对话框提示'; 1502 = '任务模型输入'; 1503 = '任务-确定并下载'; 1504 = '任务-取消';
-  1505 = '继续' }
+  1500 = '添加下载任务'; 1501 = '任务对话框提示'; 1502 = '任务模型输入'; 1503 = '任务-确定并下载'; 1504 = '任务-取消' }
 # 1470 已停用（左侧列表“进度”列改成自绘：上百分比 + 下彩色条，没有控件可枚举）
+# 1505 已停用（不再单独放“继续”按钮，1400 会按选中行切成“继续”），编号保留，只作右键菜单命令号
 # 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
 $idmSettings = 2011
 
@@ -174,18 +205,26 @@ $spec = 'Xenova/bert-base-uncased/onnx/model.onnx'
 
 Write-Host "=== 1) 启动界面（预填模型，不自动开始） ==="
 $p = Start-Process -FilePath $Exe -ArgumentList @($spec, '--out', $Tmp, '--config', $cfg, '-c', '4', '-t', '8', '--exit-done') -PassThru
-Start-Sleep -Seconds 3
-$hwnd = ([System.Diagnostics.Process]::GetProcessById($p.Id)).MainWindowHandle
+$hwnd = Wait-MainHwnd $p 15
+if ($hwnd -eq [IntPtr]::Zero) { Write-Host '!! 主窗口在 15 秒内没出来（进程可能没起来），后面的检查无法进行'; exit 2 }
 $kids = Get-Kids $hwnd
 $kids | Group-Object Cls | ForEach-Object { "控件类 $($_.Name) x $($_.Count)" } | Sort-Object
 $byId = @{}
 foreach ($k in $kids) { if ($k.Id -gt 0) { $byId[$k.Id] = $k.H } }
-foreach ($need in @(1002, 1017, 1019, 1028, 1500, 1505, 1400, 1401, 1402)) {
-  if (-not $byId.ContainsKey($need)) { Write-Host "缺少控件: $need $($idMap[$need])" }
+$needIds = @(1002, 1017, 1019, 1028, 1400, 1401, 1402, 1500)
+$missing = @($needIds | Where-Object { -not $byId.ContainsKey($_) })
+Check ($missing.Count -eq 0) "主窗口控件齐全 1002/1017/1019/1028/1400/1401/1402/1500，缺 $(@($missing).Count) 个"
+Check (-not $byId.ContainsKey(1505)) '没有 1505 独立“继续”按钮（1400 已复用成停止/继续）'
+Check (@(@($kids | Where-Object { $_.Cls -eq 'Button' })).Count -eq 6) '主窗口 6 个 Button（浏览/打开目录/最近/添加任务/停止/取消）'
+if (-not ($byId.ContainsKey(1017) -and $byId.ContainsKey(1028) -and $byId.ContainsKey(1400))) {
+  Write-Host '!! 左侧列表(1017)/汇总行(1028)/停止-继续(1400) 不全，后面的检查无法进行'; exit 2
 }
 # 说明：跨进程读 EDIT 内容会被系统屏蔽（返回空），所以只能确认控件存在
 "汇总行初始文本 : " + [W]::Txt($byId[1028])
-"未开始下载时: 停止可用=$([W]::IsWindowEnabled($byId[1400])) (期望 False，无选中行)  添加下载任务可用=$([W]::IsWindowEnabled($byId[1500])) (期望 True)  继续可用=$([W]::IsWindowEnabled($byId[1505])) (期望 False，没有已停止的任务)"
+$btn0Text = [W]::Txt($byId[1400]); $btn0On = [W]::IsWindowEnabled($byId[1400]); $addOn = [W]::IsWindowEnabled($byId[1500])
+"未开始下载时: 1400 按钮文字=[$btn0Text] 可用=$btn0On (期望 [停止] False，无选中行)  添加下载任务可用=$addOn (期望 True)"
+Check ($btn0Text -eq '停止' -and -not $btn0On) '未下载时 1400 文字=[停止] 且灰显'
+Check $addOn '未下载时 1500 添加下载任务可用'
 
 Write-Host "=== 2) 菜单打开设置窗口 → 点击“保存设置” → 确定 ==="
 $sh = Open-Settings $hwnd
@@ -194,15 +233,18 @@ else {
   $setKids = Get-Kids $sh
   $setIds = @{}
   foreach ($k in $setKids) { if ($k.Id -gt 0) { $setIds[$k.Id] = $k.H } }
-  foreach ($need in @(1005, 1006, 1007, 1008, 1009, 1013, 1014, 1450, 1451)) {
-    if (-not $setIds.ContainsKey($need)) { Write-Host "设置窗口缺少控件: $need $($idMap[$need])" }
-  }
+  $setMissing = @(@(1005, 1006, 1007, 1008, 1009, 1013, 1014, 1450, 1451) | Where-Object { -not $setIds.ContainsKey($_) })
+  foreach ($need in $setMissing) { Write-Host "设置窗口缺少控件: $need $($idMap[$need])" }
+  Check ($setMissing.Count -eq 0) '设置窗口控件齐全 1005~1009/1013/1014/1450/1451'
+  Check ($setIds.ContainsKey(1204)) '设置窗口有 sha256 台账跳过重复 勾选框 1204'
   # 设置窗口应居中在主窗口附近，而不是跑到显示器左上角
   $mr = [G]::Rect($hwnd); $sr = [G]::Rect($sh)
   if ($mr.Count -ge 4 -and $sr.Count -ge 4) {
     $mcx = [int](($mr[0] + $mr[2]) / 2); $mcy = [int](($mr[1] + $mr[3]) / 2)
     $scx = [int](($sr[0] + $sr[2]) / 2); $scy = [int](($sr[1] + $sr[3]) / 2)
-    "  设置窗位置 ($($sr[0]),$($sr[1])) $($sr[2]-$sr[0])x$($sr[3]-$sr[1])，主窗中心($mcx,$mcy)，中心偏差 $($scx-$mcx), $($scy-$mcy) px  (期望接近 0)"
+    $dxc = $scx - $mcx; $dyc = $scy - $mcy
+    "  设置窗位置 ($($sr[0]),$($sr[1])) $($sr[2]-$sr[0])x$($sr[3]-$sr[1])，主窗中心($mcx,$mcy)，中心偏差 $dxc, $dyc px  (期望接近 0)"
+    Check ([Math]::Abs($dxc) -lt 80 -and [Math]::Abs($dyc) -lt 80) '设置窗口居中在主窗口上（中心偏差 < 80px）'
   } else { Write-Host '!! 取窗口矩形失败' }
   if ($SettingsShot -ne '') { Save-Shot $sh $SettingsShot }
   [W]::Click($sh, 1013)
@@ -223,14 +265,30 @@ if ($th -eq [IntPtr]::Zero) {
 } else {
   $taskIds = @{}
   foreach ($k in (Get-Kids $th)) { if ($k.Id -gt 0) { $taskIds[$k.Id] = $k.H } }
-  foreach ($need in @(1501, 1502, 1503, 1504)) {
-    if (-not $taskIds.ContainsKey($need)) { Write-Host "任务对话框缺少控件: $need $($idMap[$need])" }
-  }
+  $taskMissing = @(@(1501, 1502, 1503, 1504) | Where-Object { -not $taskIds.ContainsKey($_) })
+  foreach ($need in $taskMissing) { Write-Host "任务对话框缺少控件: $need $($idMap[$need])" }
+  Check ($taskMissing.Count -eq 0) '添加下载任务对话框控件齐全 1501~1504'
   "任务对话框控件齐全；模型输入框已由命令行预填，点【确定并下载】"
   [W]::Click($th, 1503)
 }
+Check ($th -ne [IntPtr]::Zero) '点 1500 后“添加下载任务”对话框（AmdlAddTaskWindowClass）能打开'
+# 任务刚加入时：解析状态要在左侧模型列表里占一行，整体信息那一行不该出现“正在解析”
+$pendingRow = $false; $pendingSummary = $false; $parsingInSummary = $false
+for ($j = 0; $j -lt 12; $j++) {
+  $rows0 = [int][W]::Send($byId[1017], $LVM_GETITEMCOUNT, 0, 0)
+  $st0 = [W]::Txt($byId[1028])
+  if ($st0 -match '正在解析') { $parsingInSummary = $true }
+  if ($st0 -match '状态见下方列表') {
+    $pendingSummary = $true
+    if ($rows0 -ge 1) { $pendingRow = $true; "  解析占位行约在 $(($j*4).ToString())00ms 出现: 文件行=$rows0  汇总=[$st0]"; break }
+  }
+  Start-Sleep -Milliseconds 400
+}
+"  解析占位行采样: 行出现=$pendingRow  汇总用过[状态见下方列表]=$pendingSummary  汇总里出现[正在解析]=$parsingInSummary (最后一项期望 False；前两项没采到只是解析太快，确定性检查见 -ResolveRowTest)"
+Check (-not $parsingInSummary) '整体信息行（1028）不出现“正在解析”'
 $shotDone = $false
-for ($i = 0; $i -lt 8; $i++) {  # 16 秒：足够解析+下载中截图，又不至于下载完再点停止
+$sawStopBtn = $false; $maxChunkRows = 0
+for ($i = 0; $i -lt 22; $i++) {  # 最多 44 秒：站点列表 API 偶尔要十几秒才解析出来，必须等到真开始下载再点停止
   Start-Sleep -Seconds 2
   $rows = [int][W]::Send($byId[1017], $LVM_GETITEMCOUNT, 0, 0)
   $st = [W]::Txt($byId[1028])
@@ -244,7 +302,12 @@ for ($i = 0; $i -lt 8; $i++) {  # 16 秒：足够解析+下载中截图，又不
       if ($c -gt $chunkRows) { $chunkRows = $c }
     }
   }
-  "    下载中: 停止可用=$([W]::IsWindowEnabled($byId[1400])) (期望 True，已自动选中首行)  添加下载任务可用=$([W]::IsWindowEnabled($byId[1500])) (期望 True)  分块行=$chunkRows"
+  $btnNote = if ($st -match '状态见下方列表') { '这一拍还在解析：只有占位行，没有可操作文件，灰显是对的' } else { '期望 [停止] True，已自动选中首行' }
+  $b1400 = [W]::Txt($byId[1400]); $on1400 = [W]::IsWindowEnabled($byId[1400]); $on1500 = [W]::IsWindowEnabled($byId[1500])
+  if ($chunkRows -gt $maxChunkRows) { $maxChunkRows = $chunkRows }
+  if ($chunkRows -ge 1 -and $b1400 -eq '停止' -and $on1400) { $sawStopBtn = $true }
+  if ($st -match '状态见下方列表' -and $on1400) { $script:parseBtnOn = $true }   # 占位行不该能点停止
+  "    下载中: 1400=[$b1400] 可用=$on1400 ($btnNote)  添加下载任务可用=$on1500 (期望 True)  分块行=$chunkRows"
   # 下载若干秒后再截图：这样分块列表里既有“下载中/等待”也有“完成”，能看到行是按状态分组的
   if ($Shot -ne '' -and -not $shotDone -and $rows -ge 1 -and $chunkRows -ge 1 -and $i -ge 4) {
     Save-Shot $hwnd $Shot
@@ -260,8 +323,14 @@ for ($i = 0; $i -lt 8; $i++) {  # 16 秒：足够解析+下载中截图，又不
     }
     $shotDone = $true
   }
+  # 已经在下载（1400 亮着、分块列表有条目）而且该截的图截完了 → 立刻结束采样去点停止，
+  # 别让 418MB 在下限时间里下完（下载完就没有“已停止”可验了）
+  if ($sawStopBtn -and ($shotDone -or $Shot -eq '')) { break }
 }
 if ($Shot -ne '' -and -not $shotDone) { Save-Shot $hwnd $Shot }
+Check $sawStopBtn '下载中 1400 文字=[停止] 且可用（自动选中首行）'
+Check ($maxChunkRows -ge 1) '下载中右侧分块列表（1420 系列）有条目'
+Check (-not $script:parseBtnOn) '解析那一拍（列表里只有占位行）1400 不亮'
 Write-Host "=== 4) 点击“停止” ==="
 [W]::Click($hwnd, 1400)
 if (-not $p.WaitForExit(60000)) { Write-Host '超时未退出'; Stop-Process -Id $p.Id -Force }
@@ -272,19 +341,28 @@ if (Test-Path "$Tmp\$stateName") {
   $s = Get-Content "$Tmp\$stateName" -Raw
   Write-Host ('  state: ' + $s.Substring(0, [Math]::Min(140, $s.Length)))
 }
+Check ($p.ExitCode -eq 130) '主流程：点 1400 停止后退出码 130'
+Check ((Test-Path "$Tmp\$(($spec -split '/')[-1]).part") -and (Test-Path "$Tmp\$stateName")) '主流程：停止后 .part 与 .state 都保留'
 
 Write-Host "=== 5) 再次启动，从断点续传至完成 ==="
 $p2 = Start-Process -FilePath $Exe -ArgumentList @($spec, '--config', $cfg, '--autostart', '--exit-done') -Wait -PassThru
 Write-Host "第二次退出码 = $($p2.ExitCode)  (期望 0)"
 Get-ChildItem $Tmp | ForEach-Object { "  $($_.Name)  $($_.Length)" }
 $final = Join-Path $Tmp (($spec -split '/')[-1])
+$h = ''
 if (Test-Path $final) {
   $h = ((certutil -hashfile $final SHA256 | Select-Object -Index 1) -replace ' ', '')
   Write-Host "  最终 sha256: $h"
 }
+Check ($p2.ExitCode -eq 0) '主流程：第二次启动从断点续传并完成，退出码 0'
+Check ($h -eq '92b66126e73e6667ef701c253d0a6be8e6709bb6a03436de226b4f64ff3cbf35') '主流程：418MB model.onnx 的 sha256 与基线一致'
+Check ((Test-Path "$Tmp\download.log") -and ((Get-Content "$Tmp\download.log" -Raw) -match '续传: ')) '主流程：日志里有“续传: … 已完成 x/y 块”（不是从头下）'
 Write-Host '=== 6) 检查自动保存的目录/模型（未点“保存设置”也应写入） ==='
 if (Test-Path $cfg) {
   Get-Content $cfg -Encoding UTF8 | Select-String -Pattern '^(out_dir|recent_dirs|last_models)\s*=' | ForEach-Object { "  $_" }
+  $autoSave = Get-Content $cfg -Encoding UTF8 -Raw
+  Check ($autoSave -imatch ('out_dir\s*=\s*' + [regex]::Escape($Tmp))) '自动保存：out_dir 就是本次下载目录（没点保存设置也写回）'
+  Check ($autoSave -imatch 'last_models\s*=.*model\.onnx') '自动保存：last_models 记下这条写法'
 } else { Write-Host '!! 未写出配置文件' }
 if ($PerFileTest) {
   Write-Host '=== 7) 按文件停止 / 取消（-PerFileTest）==='
@@ -318,6 +396,15 @@ if ($PerFileTest) {
     if ($proc.HasExited) { "进程提前退出: $($proc.ExitCode)"; return }
     Start-Sleep -Seconds 2
     $hwnd = $proc.MainWindowHandle
+    if ($btnId -eq 1400) {
+      # 下载中：复用按钮 1400 应当写“停止”并且可用（停下后同一按钮会变“继续”，见 -ResumeTest）
+      $idsW = @{}
+      foreach ($k in (Get-Kids $hwnd)) { if ($k.Id -gt 0) { $idsW[$k.Id] = $k.H } }
+      if ($idsW.ContainsKey(1400)) {
+        $script:pfBtnText = [W]::Txt($idsW[1400]); $script:pfBtnOn = [W]::IsWindowEnabled($idsW[1400])
+        "    点停止前: 1400 按钮=[$script:pfBtnText] 可用=$script:pfBtnOn (期望 [停止] True)  汇总行含正在解析=$([W]::Txt($idsW[1028]) -match '正在解析')"
+      }
+    }
     [W]::Click($hwnd, $btnId)
     if ($confirmTitle -ne '') { Answer-Confirm $confirmTitle }
     if (-not $proc.WaitForExit(60000)) { Write-Host '超时未退出'; Stop-Process -Id $proc.Id -Force }
@@ -327,6 +414,9 @@ if ($PerFileTest) {
   Wait-LogThenClick $p3 $pf 1400
   "停止按钮退出码 = $($p3.ExitCode)  (期望 130)"
   "停止后 part=$((Test-Path "$pf\$fileName.part")) state=$((Test-Path "$pf\$fileName.state"))  (期望 True True)"
+  Check ($script:pfBtnText -eq '停止' -and $script:pfBtnOn) '按文件：下载中 1400 文字=[停止] 且可用'
+  Check ($p3.ExitCode -eq 130) '按文件“停止”：退出码 130'
+  Check ((Test-Path "$pf\$fileName.part") -and (Test-Path "$pf\$fileName.state")) '按文件“停止”：.part/.state 都保留'
 
   # 从头下 + 清空日志，否则“开始下载”会匹配到上一轮的旧日志，点击太早导致按钮未生效
   Remove-Item "$pf\download.log", "$pf\$fileName.part", "$pf\$fileName.state" -Force -ErrorAction SilentlyContinue
@@ -334,9 +424,11 @@ if ($PerFileTest) {
   Wait-LogThenClick $p4 $pf 1401 '确认取消'
   "取消按钮退出码 = $($p4.ExitCode)  (期望 130)"
   "取消后 part=$((Test-Path "$pf\$fileName.part")) state=$((Test-Path "$pf\$fileName.state"))  (期望 False False)"
+  Check ($p4.ExitCode -eq 130) '按文件“取消”：退出码 130'
+  Check (-not (Test-Path "$pf\$fileName.part") -and -not (Test-Path "$pf\$fileName.state")) '按文件“取消”：.part/.state 已删除'
 }
 if ($ResumeTest) {
-  Write-Host '=== 8) 停止后用“继续”(1505) 从断点接着传（不用重新添加任务） ==='
+  Write-Host '=== 8) 停止后 1400 按钮变[继续]，点一下从断点接着传（不用重新添加任务）==='
   $rz = Join-Path $Tmp 'resume'
   Remove-Item $rz -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $rz | Out-Null
@@ -353,18 +445,25 @@ if ($ResumeTest) {
   $dl = (Get-Date).AddSeconds(45)
   $ids6 = @{}
   $onResume = $false
+  $btn1 = ''
   while ((Get-Date) -lt $dl -and -not $p6.HasExited) {
     Start-Sleep -Milliseconds 700
     $ids6 = Get-Ids6 $p6
-    if ($ids6.ContainsKey(1505) -and [W]::IsWindowEnabled($ids6[1505])) { $onResume = $true; break }
+    # 1400 是复用按钮：下载中写“停止”，选中已停止的那一行后写“继续”，这时点它就是从断点接着传
+    if ($ids6.ContainsKey(1400) -and [W]::IsWindowEnabled($ids6[1400]) -and [W]::Txt($ids6[1400]) -eq '继续') {
+      $onResume = $true
+      $btn1 = [W]::Txt($ids6[1400])
+      break
+    }
   }
   $sum1 = if ($ids6.ContainsKey(1028)) { [W]::Txt($ids6[1028]) } else { '(无汇总行)' }
-  $btn1 = if ($ids6.ContainsKey(1505)) { [W]::Txt($ids6[1505]) } else { '(无按钮)' }
-  "  --max-time 停止后: 继续可用=$onResume (期望 True)  按钮文字=[$btn1] (期望 继续 (1))"
+  "  --max-time 停止后: 1400 文字=[$btn1] 可用=$onResume (期望 [继续] True，选中停止行即可续传)"
   "  汇总行: $sum1   (期望含 已停止 1)"
-  if (-not $onResume) { Write-Host '!! “继续”没有变亮，后面的检查跳过' }
+  Check ($btn1 -eq '继续' -and $onResume) '续传：--max-time 停止后 1400 文字变[继续] 且可用'
+  Check ($sum1 -match '已停止 1') '续传：汇总行末尾写“已停止 1”'
+  if (-not $onResume) { Write-Host '!! 1400 没有变成“继续”，后面的检查跳过' }
   else {
-    [W]::Click($p6.MainWindowHandle, 1505)
+    [W]::Click($p6.MainWindowHandle, 1400)  # 同一个按钮，这时它是“继续”
     $dl2 = (Get-Date).AddSeconds(30)
     $resumed = $false
     $sum2 = ''
@@ -376,27 +475,35 @@ if ($ResumeTest) {
       if ($sum2 -notmatch '已停止' -and $sum2 -match '下载中 [1-9]') { $resumed = $true; break }
     }
     $rows6 = if ($ids6.ContainsKey(1017)) { [int][W]::Send($ids6[1017], $LVM_GETITEMCOUNT, 0, 0) } else { 0 }
-    "  点[继续]之后: 重新下载中=$resumed (期望 True)  文件行=$rows6 (期望 1，行不会被删掉重建)"
+    $btn2 = if ($ids6.ContainsKey(1400)) { [W]::Txt($ids6[1400]) } else { '(无按钮)' }
+    "  点[继续]之后: 重新下载中=$resumed (期望 True)  文件行=$rows6 (期望 1，行不会被删掉重建)  1400 文字回到=[$btn2] (期望 停止)"
     "  汇总行: $sum2"
     $lg6 = if (Test-Path "$rz\download.log") { Get-Content "$rz\download.log" -Encoding UTF8 -Raw } else { '' }
     $kResume = ($lg6 -match '继续 \d+ 个任务里的')
     $kPrepare = ($lg6 -match '准备继续')
     $kKeep = ($lg6 -match '已停止，保留断点')
-    "  日志: 含[继续 N 个任务]=$kResume  含[准备继续]=$kPrepare  含[已停止，保留断点]=$kKeep"
+    "  日志: 含[准备继续]=$kPrepare  含[已停止，保留断点]=$kKeep  （菜单 2013 才会写的[继续 N 个任务]=$kResume，按钮走的是单文件续传）"
     $hasPart = Test-Path "$rz\model.onnx.part"
     $hasState = Test-Path "$rz\model.onnx.state"
     "  断点文件: part=$hasPart state=$hasState (期望 True True)"
-    # 再停一次：应当还能继续（按钮重新变亮）
-    if ($ids6.ContainsKey(1400) -and [W]::IsWindowEnabled($ids6[1400])) {
+    Check $resumed '续传：点 1400（继续）之后汇总行重新出现“下载中 1”、没有“已停止”'
+    Check ($rows6 -ge 1) '续传：左侧还是那一行，没有被删掉重建'
+    Check ($btn2 -eq '停止') '续传：续传开始后 1400 文字回到[停止]'
+    Check ($kPrepare -and $kKeep) '续传：日志有[准备继续: … 已完成 x/y 块] 与[已停止，保留断点可续传]'
+    Check ($hasPart -and $hasState) '续传：续传过程中断点文件还在'
+    # 再停一次：1400 应当又变回“继续”（可以反复续传）
+    if ($ids6.ContainsKey(1400) -and [W]::IsWindowEnabled($ids6[1400]) -and [W]::Txt($ids6[1400]) -eq '停止') {
       [W]::Click($p6.MainWindowHandle, 1400)
       $dl3 = (Get-Date).AddSeconds(25)
       $again = $false
       while ((Get-Date) -lt $dl3 -and -not $p6.HasExited) {
         Start-Sleep -Milliseconds 700
         $ids6 = Get-Ids6 $p6
-        if ($ids6.ContainsKey(1505) -and [W]::IsWindowEnabled($ids6[1505])) { $again = $true; break }
+        if ($ids6.ContainsKey(1400) -and [W]::IsWindowEnabled($ids6[1400]) -and [W]::Txt($ids6[1400]) -eq '继续') { $again = $true; break }
       }
-      "  第二次停止后: 继续仍可用=$again (期望 True，可以反复续传)"
+      "  第二次停止后: 1400 又变回 [继续] 可用=$again (期望 True，可以反复续传)"
+    } else {
+      Write-Host '!! 续传后 1400 没有回到“停止”，跳过反复续传的检查'
     }
   }
   if (-not $p6.HasExited) {
@@ -406,6 +513,9 @@ if ($ResumeTest) {
   $partAfter = Test-Path "$rz\model.onnx.part"
   $stateAfter = Test-Path "$rz\model.onnx.state"
   "  退出码=$($p6.ExitCode)  关闭后 part=$partAfter state=$stateAfter (期望断点还在)"
+  Check ($again -eq $true) '续传：第二次停止后 1400 又变回[继续]（可以反复续传）'
+  Check ($p6.ExitCode -eq 130) '续传：关闭时退出码 130（有文件被停止）'
+  Check ($partAfter -and $stateAfter) '续传：关窗后断点仍在（下次启动还能接着下）'
   Get-Content "$rz\download.log" -Encoding UTF8 | Select-Object -Last 12 | ForEach-Object { "    $_" }
 }
 if ($MultiTabTest) {
@@ -432,6 +542,7 @@ if ($MultiTabTest) {
     }
   }
   "左侧文件行=$rows  右侧 Tab 页=$tabs  (期望两者相等且 >=2)"
+  Check ($tabs -ge 2 -and $rows -eq $tabs) '多文件：左侧行数 == 右侧 Tab 页数（解析占位行不会多算一行）'
   if ($MultiShot -ne '' -and $rows -ge 2) { Save-Shot $p5.MainWindowHandle $MultiShot }
   if (-not $p5.HasExited) {
     [W]::PostMessageW($p5.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
@@ -465,7 +576,54 @@ if ($HashSkipTest) {
   "  改名后带 #sha256 再跑: 退出码=$($p8.ExitCode) (期望 0)  日志含[按填写的 sha256]=$sha2ok  日志含[跳过/本地复用]=$reused"
   $newLen = (Get-Item "$hs\tokenizer.json" -ErrorAction SilentlyContinue).Length
   "  没有新的 .part 文件=$($parts8 -eq 0) (期望 True)  复用出的文件 $newLen 字节 (期望 $origLen)"
+  Check ($p7.ExitCode -eq 0 -and $ledger -and $sidecar) '台账：第一次下载退出码 0，写出 sha256.txt 与 <名>.sha256.txt'
+  Check ($p8.ExitCode -eq 0 -and $sha2ok -and $reused) '台账：改名后带 #sha256 再跑退出码 0，日志有[按填写的 sha256] 与[跳过下载，已硬链接…]'
+  Check ($parts8 -eq 0 -and $newLen -eq $origLen) '台账：没有新的 .part，复用出的文件字节数与原文件一致'
   ($lg8 -split "`n" | Select-Object -Last 8 | ForEach-Object { "    $_" }) -join "`n"
+}
+if ($ResolveRowTest) {
+  Write-Host '=== 11) 解析中的任务在左侧列表占一行（-ResolveRowTest），整体信息那一行不写正在解析 ==='
+  $rs = Join-Path $Tmp 'resolve'
+  Remove-Item $rs -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path $rs | Out-Null
+  $rsCfg = Join-Path $rs 'rs.ini'
+  $cliExe5 = Join-Path (Split-Path $Exe) 'amdl.exe'
+  if (Test-Path $cliExe5) { & $cliExe5 --init --config $rsCfg -o $rs -c 2 -t 4 -s hf,hf-mirror | Out-Null }
+  # 故意用不存在的仓库：解析要跑几秒（够采样），最后没有文件可下，退出码应为 1
+  $badSpec = 'opencode-no-such-org-9x7q/no-such-repo-9x7q/config.json'
+  $p9 = Start-Process -FilePath $Exe -ArgumentList @($badSpec, '--config', $rsCfg, '--autostart', '--exit-done') -PassThru
+  $sawRow = $false
+  $parsingInSummary = $false
+  $lastRows = 0
+  $sumSeen = ''
+  $dlR = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $dlR -and -not $p9.HasExited) {
+    Start-Sleep -Milliseconds 300
+    $idsR = @{}
+    foreach ($k in (Get-Kids $p9.MainWindowHandle)) { if ($k.Id -gt 0) { $idsR[$k.Id] = $k.H } }
+    if (-not ($idsR.ContainsKey(1017) -and $idsR.ContainsKey(1028))) { continue }
+    $r = [int][W]::Send($idsR[1017], $LVM_GETITEMCOUNT, 0, 0)
+    $s = [W]::Txt($idsR[1028])
+    if ($r -gt $lastRows) { $lastRows = $r }
+    if ($s -match '正在解析') { $parsingInSummary = $true }
+    if ($s -match '状态见下方列表' -and $r -ge 1 -and $sumSeen -eq '') { $sawRow = $true; $sumSeen = $s }
+  }
+  if (-not $p9.WaitForExit(90000)) { Write-Host '!! GUI 未退出，强杀'; Stop-Process -Id $p9.Id -Force }
+  "  左侧列表出现过[正在解析]占位行=$sawRow (期望 True)  采样到的最多行数=$lastRows (期望 >=1，任务失败后行也留着)"
+  "  汇总行当时文本: [$sumSeen]"
+  "  汇总行里出现过[正在解析]=$parsingInSummary (期望 False，解析状态只写在列表那一行)"
+  "  退出码=$($p9.ExitCode) (期望 1，解析不出文件)"
+  if (Test-Path "$rs\download.log") {
+    $lg9 = Get-Content "$rs\download.log" -Encoding UTF8 -Raw
+    "  日志含[没有解析出可下载]=$($lg9 -match '没有解析出可下载的文件')"
+    Check ($lg9 -match '没有解析出可下载的文件') '解析：日志说清“没有解析出可下载的文件”（而不是提示去点“继续”）'
+    ($lg9 -split "`n" | Where-Object { $_ -match '解析|没有|失败' } | Select-Object -Last 5 | ForEach-Object { "    $($_.Trim())" }) -join "`n"
+  }
+  Check $sawRow '解析：左侧列表出现过解析占位行'
+  Check (-not $parsingInSummary) '解析：汇总行任何一拍都没有“正在解析”'
+  Check ($lastRows -ge 1) '解析：任务失败后那一行还在列表里（状态列改成“解析失败”）'
+  Check ($p9.ExitCode -eq 1) '解析：解析不出文件时退出码 1'
 }
 Write-Host '--- GUI 日志文件 ---'
 if (Test-Path "$Tmp\download.log") { Get-Content "$Tmp\download.log" -Encoding UTF8 | Select-Object -Last 14 }
+Summary-And-Exit

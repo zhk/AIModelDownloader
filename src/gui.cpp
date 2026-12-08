@@ -33,7 +33,7 @@
 #define IDI_APPICON 101
 // 界面显示用的版本号；改它时同步 res\app.rc 的 FILEVERSION / FileVersion / ProductVersion
 #ifndef APP_VERSION
-#define APP_VERSION L"1.1.0"
+#define APP_VERSION L"1.2.0"
 #endif
 
 #define WM_APP_FILES (WM_APP + 1)
@@ -90,7 +90,7 @@ enum {
   IDC_TASK_SPECS,
   IDC_TASK_OK,
   IDC_TASK_CANCEL,
-  IDC_RESUME,  // “继续”：把已停止/失败的任务重新排队续传
+  IDC_RESUME,  // 已不再做成主界面按钮（1400 会切成“继续”），只作右键菜单“继续下载”的命令号，编号保留
 };
 
 enum {
@@ -129,6 +129,12 @@ struct Session {
   bool done = false;
 };
 
+// 左侧列表的一行：file >= 0 是聚合后的全局文件序号；file < 0 是某个会话“还在解析/解析失败”的占位行
+struct RowRef {
+  int file = -1;
+  int sess = -1;  // 对应的 g.sessions 下标（占位行要用它取任务名）
+};
+
 struct App {
   HWND hMain = nullptr;
   HWND hOut = nullptr, hBrowse = nullptr, hOpenOut = nullptr, hRecent = nullptr;
@@ -136,8 +142,9 @@ struct App {
   HWND hSave = nullptr, hLoad = nullptr;
   HWND hAddTask = nullptr;
   HWND hTaskDlg = nullptr, hTaskSpecs = nullptr;
-  HWND hStopFile = nullptr, hCancelFile = nullptr, hResume = nullptr;
-  std::wstring resumeBtnText;  // “继续”按钮上次的文字（带停止个数，避免每帧重设）
+  // 文件列表标题行右侧的两个按钮：1400 会按选中行切换“停止”/“继续”（不再单独放“继续”按钮）
+  HWND hStopFile = nullptr, hCancelFile = nullptr;
+  std::wstring stopBtnText;  // 1400 上次的文字，避免每帧 SetWindowText
   HWND hFiles = nullptr, hTabs = nullptr, hLog = nullptr;
   HWND hSettings = nullptr;
   std::vector<std::unique_ptr<Session>> sessions;
@@ -146,9 +153,11 @@ struct App {
   // 刷新时只改变化的单元格，避免每次清空重建（否则 Tab 页会闪烁）
   std::vector<std::vector<std::wstring>> chunkCache;  // [Tab 页][行*列+列] 上次写入的文本
   std::vector<std::wstring> fileCache;                // 左侧文件列表，扁平 [行*列+列]
+  std::vector<RowRef> rows;                           // 左侧列表行 -> 文件/占位（行号不再等于文件序号）
+  std::vector<RowRef> rowsPrev;                       // 上一次写进列表的行结构：结构变了就重建（含 lParam/Tab）
   // 左侧“进度”列自绘用：每行的完成比例与颜色类别（NM_CUSTOMDRAW 读它）
   std::vector<float> fileFrac;
-  std::vector<int> fileKind;  // 0 等待 1 下载中 2 完成 3 跳过 4 失败 5 停止/取消
+  std::vector<int> fileKind;  // 0 等待 1 下载中 2 完成 3 跳过 4 失败 5 停止/取消 6 正在解析（占位行）
   int shownChunk = -1;  // 当前显示的分块列表下标，-1 = 全部隐藏
   HWND hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
   HWND hLblMaxTime = nullptr, hLblFilter = nullptr, hLblToken = nullptr;
@@ -475,6 +484,70 @@ static int stoppedFileCount() {
   return n;
 }
 
+// 还没有任何文件行的会话（正在解析，或解析完全失败）：在左侧列表里占一行，
+// 这样中途添加任务时“正在解析…”显示在自己的那一行，不去占用整体信息那一行
+static bool isPendingSession(const Session* s) { return s && s->engine && s->engine->fileCount() == 0; }
+
+static int pendingSessionCount() {
+  int n = 0;
+  for (auto& sp : g.sessions)
+    if (isPendingSession(sp.get())) ++n;
+  return n;
+}
+
+// 占位行显示用的任务名：取写法本身（去掉 #sha256 后缀），多个输入时标出个数
+static std::wstring taskLabel(const Session& s) {
+  std::string first = s.specs.empty() ? std::string("(无输入)") : Engine::stripHashSpec(s.specs[0], nullptr);
+  std::wstring w = W(first);
+  if (w.size() > 60) w = w.substr(0, 58) + L"…";
+  if (s.specs.size() > 1) w += L"  +" + std::to_wstring(s.specs.size() - 1);
+  return w;
+}
+
+static const wchar_t* pendingStatusText(const Session& s) {
+  if (s.running) return L"正在解析…";
+  if (s.lastRc == 130) return L"已取消";
+  return L"解析失败";
+}
+
+// 按会话顺序生成左侧列表的行：解析中的会话先占一行，紧接着是它自己的文件
+static void buildRows() {
+  g.rows.clear();
+  int gidx = 0;
+  for (size_t si = 0; si < g.sessions.size(); ++si) {
+    Session* s = g.sessions[si].get();
+    if (!s->engine) continue;
+    size_t n = s->engine->fileCount();
+    if (n == 0) g.rows.push_back(RowRef{-1, (int)si});
+    for (size_t i = 0; i < n; ++i) g.rows.push_back(RowRef{gidx++, (int)si});
+  }
+}
+
+// 全局文件序号 -> 列表行号（-1 = 没有这一行）
+static int rowForFile(int fileIdx) {
+  if (fileIdx < 0) return -1;
+  for (size_t r = 0; r < g.rows.size(); ++r)
+    if (g.rows[r].file == fileIdx) return (int)r;
+  return -1;
+}
+
+// 列表行号 -> 全局文件序号（-1 = 这一行是解析占位行）
+static int fileAtRow(int row) {
+  if (row < 0 || row >= (int)g.rows.size()) return -1;
+  return g.rows[(size_t)row].file;
+}
+
+// 选中行是不是“停下来等着续传”的状态（这时 1400 按钮显示“继续”）
+static bool selectedFileStalled() {
+  if (g.selFile < 0 || (size_t)g.selFile >= totalFileCount()) return false;
+  size_t local = 0;
+  Session* s = locateFile((size_t)g.selFile, &local);
+  if (!s || !s->engine) return false;
+  if (s->engine->fileDiscarded(local)) return false;
+  SnapFile sf = s->engine->snapshot(local, 0);
+  return (sf.canceled || sf.failed) && !sf.complete && !sf.skipped;
+}
+
 // ---------------------------------------------------------------- 界面刷新
 
 static void pumpLog() {
@@ -546,6 +619,7 @@ static COLORREF fileBarColor(int kind) {
     case 3: return RGB(0x9A, 0x9A, 0x9A);  // 跳过：灰
     case 4: return RGB(0xC0, 0x39, 0x2B);  // 失败：红
     case 5: return RGB(0xC8, 0x86, 0x2B);  // 停止/取消：橙
+    case 6: return RGB(0x8F, 0xB4, 0xD4);  // 正在解析（占位行）：淡蓝
     default: return RGB(0x2E, 0xA0, 0x4F);
   }
 }
@@ -748,27 +822,30 @@ static void syncChunks() {
 
 // 停止/取消按钮：默认灰显，选中一个仍可操作的文件后才变亮
 // 停止只对“还在跑”的文件有意义；已停止/失败的文件仍然可以“取消”（删掉断点重来）
+// 1400 那个按钮按选中行的状态切换“停止”/“继续”：正在下的显示停止，已停止/失败（断点还在）的显示继续
 static void updateFileButtons() {
-  BOOL canStop = FALSE, canCancel = FALSE;
+  BOOL canStop = FALSE, canResume = FALSE, canCancel = FALSE;
   if (g.selFile >= 0 && (size_t)g.selFile < totalFileCount()) {
-    SnapFile sf = snapAt((size_t)g.selFile, 0);
-    if (!sf.skipped && !sf.complete && !sf.discarded) {
-      canCancel = TRUE;
-      if (!sf.canceled && !sf.failed) canStop = TRUE;
+    size_t local = 0;
+    Session* s = locateFile((size_t)g.selFile, &local);
+    if (s && s->engine) {
+      SnapFile sf = s->engine->snapshot(local, 0);
+      bool discarded = s->engine->fileDiscarded(local);
+      // “取消”（删断点）对“已停止 / 失败但断点还在”的行也有意义，所以只排除完成/跳过/已取消
+      canCancel = (!sf.skipped && !sf.complete && !discarded) ? TRUE : FALSE;
+      canResume = (canCancel && (sf.canceled || sf.failed)) ? TRUE : FALSE;
+      canStop = (canCancel && !canResume) ? TRUE : FALSE;
     }
   }
-  if (g.hStopFile) EnableWindow(g.hStopFile, canStop);
+  if (g.hStopFile) {
+    EnableWindow(g.hStopFile, (canStop || canResume) ? TRUE : FALSE);
+    std::wstring t = canResume ? L"继续" : L"停止";
+    if (t != g.stopBtnText) {
+      g.stopBtnText = t;
+      SetWindowTextW(g.hStopFile, t.c_str());
+    }
+  }
   if (g.hCancelFile) EnableWindow(g.hCancelFile, canCancel);
-  // “继续”：有停止过/失败的文件就变亮（按钮上标出个数），下载中也能把停止的文件重新排队
-  if (g.hResume) {
-    int n = stoppedFileCount();
-    EnableWindow(g.hResume, n > 0 ? TRUE : FALSE);
-    std::wstring t = n > 0 ? L"继续 (" + std::to_wstring(n) + L")" : std::wstring(L"继续");
-    if (t != g.resumeBtnText) {
-      g.resumeBtnText = t;
-      SetWindowTextW(g.hResume, t.c_str());
-    }
-  }
 }
 
 // 左侧列表 / 右侧 Tab 双向同步
@@ -778,10 +855,11 @@ static void selectFile(int idx, bool fromList) {
   g.selFile = idx;
   if (!fromList && g.hFiles) {
     ListView_SetItemState(g.hFiles, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-    if (idx >= 0) {
+    int row = rowForFile(idx);  // 列表里可能还有“正在解析”的占位行，行号 != 文件序号
+    if (row >= 0) {
       // 只设选中、清掉 LVIS_FOCUSED：否则 ListView 会在聚焦行画一个焦点框，进度条外面套一圈很难看
-      ListView_SetItemState(g.hFiles, idx, LVIS_SELECTED, LVIS_SELECTED | LVIS_FOCUSED);
-      ListView_EnsureVisible(g.hFiles, idx, FALSE);
+      ListView_SetItemState(g.hFiles, row, LVIS_SELECTED, LVIS_SELECTED | LVIS_FOCUSED);
+      ListView_EnsureVisible(g.hFiles, row, FALSE);
     }
   }
   int tab = findTabForFile(idx);
@@ -791,28 +869,43 @@ static void selectFile(int idx, bool fromList) {
   g.syncingSelection = false;
 }
 
+// 行结构变了（占位行变文件行、新任务加入、会话被移除）就得重建列表：光比“行数”不够，
+// 占位行换成文件行时行数不变，但 lParam/Tab 页必须重建，否则选中与分块页会全部错位
+static bool rowsEqual(const std::vector<RowRef>& a, const std::vector<RowRef>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (a[i].file != b[i].file || a[i].sess != b[i].sess) return false;
+  return true;
+}
+
 static void syncFiles() {
   if (!g.hFiles) return;
-  size_t n = totalFileCount();
-  if ((size_t)ListView_GetItemCount(g.hFiles) != n) {
+  buildRows();
+  size_t n = g.rows.size();
+  size_t nFiles = totalFileCount();
+  if ((size_t)ListView_GetItemCount(g.hFiles) != n || !rowsEqual(g.rowsPrev, g.rows)) {
+    g.rowsPrev = g.rows;
     ListView_DeleteAllItems(g.hFiles);
     g.fileCache.clear();
+    g.fileFrac.clear();
+    g.fileKind.clear();  // 行结构变了：同一行可能换成另一个文件，自绘的进度格要重画
     for (size_t i = 0; i < n; ++i) {
       LVITEMW it{};
       it.mask = LVIF_TEXT | LVIF_PARAM;
       it.iItem = (int)i;
-      it.lParam = (LPARAM)i;
+      it.lParam = (LPARAM)g.rows[i].file;  // 占位行的 lParam = -1
       it.pszText = (LPWSTR)L"";
       ListView_InsertItem(g.hFiles, &it);
     }
     rebuildTabs();
-    if (g.selFile < 0 || (size_t)g.selFile >= n) {
-      size_t pick = 0;
-      for (size_t i = 0; i < n; ++i) {
+    if (g.selFile < 0 || g.selFile >= (int)nFiles) {
+      size_t pick = nFiles;
+      for (size_t i = 0; i < nFiles; ++i) {
         SnapFile sf = snapAt(i, 0);
         if (!sf.complete && !sf.skipped && !sf.failed) { pick = i; break; }
       }
-      selectFile((int)pick, false);
+      if (pick >= nFiles) pick = 0;
+      selectFile(nFiles ? (int)pick : -1, false);  // 只有“正在解析”行时不选中任何文件
     } else {
       selectFile(g.selFile, false);
     }
@@ -822,16 +915,31 @@ static void syncFiles() {
   g.fileKind.resize(n);
   std::vector<int> redraw;
   for (size_t i = 0; i < n; ++i) {
-    SnapFile sf = snapAt(i, 0);  // total / completed 是引擎里的分块计数，不取分块明细
-    double f = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
-    std::wstring cells[kFileCols] = {
-        F(sf.name),
-        fileStatusText(sf),
-        pctText(f),
-        F(sf.complete || sf.skipped || sf.canceled ? "--" : u::fmtSpeed(sf.speed)),
-        etaText(sf),
-        std::to_wstring(sf.completed) + L"/" + std::to_wstring(sf.total),
-    };
+    std::wstring cells[kFileCols];
+    float f = 0.f;
+    int kind = 0;
+    if (g.rows[i].file < 0) {
+      // 解析占位行：文件列写这次的写法，状态列写 正在解析… / 解析失败 / 已取消
+      Session* s = (size_t)g.rows[i].sess < g.sessions.size() ? g.sessions[(size_t)g.rows[i].sess].get() : nullptr;
+      cells[0] = s ? taskLabel(*s) : L"(任务)";
+      cells[1] = s ? pendingStatusText(*s) : L"正在解析…";
+      cells[2] = L"";
+      cells[3] = L"--";
+      cells[4] = L"--";
+      cells[5] = L"--";
+      kind = (s && !s->running) ? 4 : 6;  // 解析失败标红，还在解析用淡蓝
+    } else {
+      SnapFile sf = snapAt((size_t)g.rows[i].file, 0);  // total / completed 是引擎里的分块计数，不取分块明细
+      double d = sf.size > 0 ? (double)sf.done / (double)sf.size : 0.0;
+      cells[0] = F(sf.name);
+      cells[1] = fileStatusText(sf);
+      cells[2] = pctText(d);
+      cells[3] = F(sf.complete || sf.skipped || sf.canceled ? "--" : u::fmtSpeed(sf.speed));
+      cells[4] = etaText(sf);
+      cells[5] = std::to_wstring(sf.completed) + L"/" + std::to_wstring(sf.total);
+      kind = sf.failed ? 4 : (sf.skipped ? 3 : (sf.canceled ? 5 : (sf.complete ? 2 : ((sf.done > 0 || sf.hashing) ? 1 : 0))));
+      f = (float)d;
+    }
     size_t k = i * (size_t)kFileCols;
     for (int col = 0; col < kFileCols; ++col) {
       if (g.fileCache[k + (size_t)col] == cells[col]) continue;
@@ -839,10 +947,8 @@ static void syncFiles() {
       setRow(g.hFiles, (int)i, col, cells[col]);
     }
     // “进度”列是自绘的：比例或状态变了才重画那一格（列表已开 DOUBLEBUFFER，不会闪）
-    int kind = sf.failed ? 4 : (sf.skipped ? 3 : (sf.canceled ? 5 : (sf.complete ? 2 : ((sf.done > 0 || sf.hashing) ? 1 : 0))));
-    float frac = (float)f;
-    if (g.fileFrac[i] != frac || g.fileKind[i] != kind) {
-      g.fileFrac[i] = frac;
+    if (g.fileFrac[i] != f || g.fileKind[i] != kind) {
+      g.fileFrac[i] = f;
       g.fileKind[i] = kind;
       redraw.push_back((int)i);
     }
@@ -858,9 +964,15 @@ static void syncFiles() {
 static void refreshProgress() {
   size_t nFiles = totalFileCount();
   if (nFiles == 0) {
-    bool resolving = anyRunning();
-    if (g.hLblFiles)
-      SetWindowTextW(g.hLblFiles, resolving ? L"正在解析模型…" : L"尚未添加模型");
+    // 整体信息那一行不放“正在解析…”：中途也能添加任务，这一行留给已在下载的任务，
+    // 解析状态显示在左侧列表里属于该任务自己的那一行（见 syncFiles 的占位行）
+    int pending = pendingSessionCount();
+    if (g.hLblFiles) {
+      std::wstring t = pending > 0
+                           ? L"已添加 " + std::to_wstring(pending) + L" 个任务，状态见下方列表"
+                           : std::wstring(L"尚未添加模型");
+      SetWindowTextW(g.hLblFiles, t.c_str());
+    }
     syncFiles();
     if (g.selFile >= 0) syncChunks();
     return;
@@ -1086,6 +1198,7 @@ static void stopSelectedFile(bool discard) {
   lg::warn(std::string(discard ? "取消: " : "停止: ") + sf.name);
   syncFiles();
   syncChunks();
+  updateFileButtons();  // 停下来的那一行马上让 1400 变成“继续”
 }
 
 // 只继续选中的那一个文件（会话还在跑就直接塞回队列，已结束就把 run() 再跑一遍）
@@ -1096,7 +1209,8 @@ static void resumeSelectedFile() {
   Session* s = locateFile((size_t)idx, &local);
   if (!s || !s->engine) return;
   if (!s->engine->requeueStoppedFile(local)) {
-    lg::warn("这个文件不能继续：要么还在下载中/已完成，要么断点已被删除（需重新添加任务）");
+    // requeueJobLocked 会拒：分块还没退出 / 还在下载中 / 已完成 / 断点已删除
+    lg::warn("这个文件现在不能继续：要么分块还没退出（稍等一两秒再点一次），要么已在下载中/已完成/断点已删除");
     return;
   }
   if (!s->running) {
@@ -1111,18 +1225,19 @@ static void resumeSelectedFile() {
   updateFileButtons();
 }
 
-// 右键文件行：停止 / 取消 / 继续（每个文件单独控制）
-static void showFileMenu(int idx) {
-  if (idx < 0 || (size_t)idx >= totalFileCount()) return;
+// 右键文件行：停止 / 继续 / 取消（每个文件单独控制）。传进来的是列表行号，可能是“正在解析”的占位行
+static void showFileMenu(int row) {
+  int idx = fileAtRow(row);
+  if (idx < 0 || (size_t)idx >= totalFileCount()) return;  // 占位行没有可操作的文件
   selectFile(idx, true);
   SnapFile sf = snapAt((size_t)idx, 0);
   size_t local = 0;
   Session* s = locateFile((size_t)idx, &local);
-  bool canceled = sf.canceled || (s && s->engine && s->engine->fileDiscarded(local));
-  // 取消（删断点）对“已停止/失败但断点还在”的行也有意义，所以只排除完成/跳过/已取消
-  bool canCancel = !sf.skipped && !sf.complete && !canceled;
-  bool canStop = canCancel && !sf.failed && !sf.canceled;
-  bool canResume = s && !sf.skipped && !sf.complete && !canceled && (sf.failed || sf.canceled);
+  bool discarded = s && s->engine && s->engine->fileDiscarded(local);
+  // 取消（删断点）对“已停止/失败但断点还在”的行也有意义，所以只排除完成/跳过/已删除断点
+  bool canCancel = !sf.skipped && !sf.complete && !discarded;
+  bool canResume = canCancel && (sf.canceled || sf.failed);  // 已停止或失败，断点还在
+  bool canStop = canCancel && !canResume;
   HMENU pm = CreatePopupMenu();
   AppendMenuW(pm, MF_STRING | (canStop ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_STOP_FILE,
               L"停止下载（保留断点）");
@@ -1162,9 +1277,18 @@ static void onDone(uint64_t id, int rc) {
       lg::warn("任务 #" + std::to_string(id) + " 已取消选中项，断点已删除（要重下请重新添加任务）");
     if (done->engine && done->engine->stoppedFiles() > 0)
       lg::warn("任务 #" + std::to_string(id) + " 已停止 " + std::to_string(done->engine->stoppedFiles()) +
-               " 个文件，点“继续”可从断点接着下");
-  } else
-    lg::error("任务 #" + std::to_string(id) + " 存在失败项 (代码 " + std::to_string(rc) + ")，点“继续”可重试");
+               " 个文件，选中那一行后按钮会变成“继续”，点一下可从断点接着下");
+  } else {
+    // 一个文件都没解析出来（写法写错 / 需要 token）时，“继续”是救不回来的：
+    // 断点根本不存在，只能改好写法重新添加任务
+    size_t nf = done->engine ? done->engine->fileCount() : 0;
+    if (nf == 0)
+      lg::error("任务 #" + std::to_string(id) + " 存在失败项 (代码 " + std::to_string(rc) +
+                ")，没有解析出可下载的文件：检查写法是否正确、是否需要 token，改好后重新添加任务");
+    else
+      lg::error("任务 #" + std::to_string(id) + " 存在失败项 (代码 " + std::to_string(rc) +
+                ")，选中那一行后按钮会变成“继续”，点一下可重试");
+  }
 
   g.lastRc = rc ? rc : g.lastRc;
   refreshProgress();
@@ -1587,9 +1711,8 @@ static void layout(HWND h, int cw, int ch) {
   y += rowH + m;
 
   // 添加下载任务（唯一入口，点开对话框输入模型名，确定后立即开始下载）
+  // 续传不再单独放按钮：文件列表标题行那个“停止”按钮会按选中行变成“继续”
   MoveWindow(g.hAddTask, x, y, Sc(148), btnH, TRUE);
-  // “继续”是任务级操作（把停止过/失败的文件重新排队），跟添加按钮放同一行
-  MoveWindow(g.hResume, x + Sc(156), y, Sc(84), btnH, TRUE);
   y += btnH + m;
 
   // 下半区：左文件列表 / 右文件详情 Tab + 底部日志
@@ -1617,7 +1740,7 @@ static void layout(HWND h, int cw, int ch) {
   int fileBtnW = Sc(64);  // 只有“停止”“取消”两个字，按钮不用太宽
   int fx = x + leftW - fileBtnW * 2 - m;
   // “文件”列吸收左栏多余宽度（其余列固定），窗口加宽时文件名不用被截断
-  int nameW = leftW - Sc(52 + 64 + 84 + 56 + 56) - Sc(20);  // 20 留给竖直滚动条
+  int nameW = leftW - Sc(78 + 64 + 84 + 56 + 56) - Sc(20);  // 20 留给竖直滚动条
   if (nameW < Sc(100)) nameW = Sc(100);
   SendMessageW(g.hFiles, LVM_SETCOLUMNWIDTH, (WPARAM)kColName, (LPARAM)nameW);
   MoveWindow(g.hLblFiles, x, y, fx - x - m, fileRowH, TRUE);
@@ -1715,15 +1838,14 @@ static void onCreate(HWND h) {
   g.hAddTask = mkButton(h, IDC_ADD_TASK, L"+ 添加下载任务", true);
 
   mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"尚未添加模型");
+  // 1400 会随选中行切换文字：正在下的显示“停止”，已停止/失败的显示“继续”
   g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止", false);
   g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消", false);
-  // “继续”：把停止过/失败的文件重新排队（断点还在就接着传），不用重新添加任务
-  g.hResume = mkButton(h, IDC_RESUME, L"继续", false);
   EnableWindow(g.hStopFile, FALSE);
   EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
   addCol(g.hFiles, kColName, L"文件", 146);
-  addCol(g.hFiles, kColStatus, L"状态", 52);
+  addCol(g.hFiles, kColStatus, L"状态", 78);  // “正在解析…”/“完成+校验”要放得下
   addCol(g.hFiles, kColPct, L"进度", 64);  // 自绘：一条铺满单元格的彩色进度条（见 onFileListDraw）
   addCol(g.hFiles, kColSpeed, L"速度", 84);
   addCol(g.hFiles, kColEta, L"剩余", 56);
@@ -1827,7 +1949,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == kTimerRefresh) {
         pumpLog();
-        if (anyRunning()) refreshProgress();
+        // 还在解析（只有占位行）时也要刷界面；没在下载时只同步一次 1400 的文字/灰显
+        if (anyRunning() || pendingSessionCount() > 0) refreshProgress();
+        else updateFileButtons();
       }
       return 0;
     case WM_APP_FILES:
@@ -1850,12 +1974,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_ADD_TASK:
           openAddTask();
           break;
-        case IDC_RESUME:
-        case IDM_RESUME:
+        case IDM_RESUME:  // 菜单：把各会话里“已停止/失败”的文件一次性重新排队
           resumeStoppedSessions();
           break;
-        case IDC_STOP_FILE:
-          stopSelectedFile(false);
+        case IDC_STOP_FILE:  // 同一个按钮：正在下的停止，已停止/失败的接着传
+          if (selectedFileStalled())
+            resumeSelectedFile();
+          else
+            stopSelectedFile(false);
           break;
         case IDC_CANCEL_FILE:
           stopSelectedFile(true);

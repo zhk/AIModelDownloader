@@ -19,6 +19,10 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $srcDir = Join-Path $root 'src'
 if ($OutDir -eq '') { $OutDir = Join-Path $root 'build' }
+# -OutDir 传相对路径（如 -OutDir build_clang）时必须解析成绝对路径：构建命令里会先 `cd /d <OutDir>`，
+# 相对路径会变成 build_clang\build_clang\xxx.exe，rc 报 RC1109、链接报 LNK1104
+elseif (-not [IO.Path]::IsPathRooted($OutDir)) { $OutDir = [IO.Path]::GetFullPath((Join-Path $root $OutDir)) }
+else { $OutDir = [IO.Path]::GetFullPath($OutDir) }
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 
 function SrcPath([string]$name) { return '"' + (Join-Path $srcDir $name) + '"' }
