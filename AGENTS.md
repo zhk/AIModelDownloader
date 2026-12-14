@@ -10,10 +10,9 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
 从 HuggingFace / hf-mirror / 魔搭 ModelScope 等站点 **多线程 + 分块 + 多站点并行** 下载，支持断点续传与 sha256 校验。
 
 - 纯 C++20，**只用 Windows 自带 API**：WinHTTP + bcrypt + Win32/公共控件。**禁止引入第三方库**（这是项目的核心约束）。
-- 两个可执行文件：
-  - `build\amdl.exe` — 控制台版（ANSI/VT 实时刷新界面）
-  - `build\amdlg.exe` — Win32 GUI 版（原生控件，无 GUI 库；界面不用对话框模板，只有一个很小的
-    `res\app.rc` 放图标与版本信息）
+- 单个可执行文件：`build\amdlg.exe` — Win32 GUI 版（原生控件，无 GUI 库；界面不用对话框模板，只有一个很小的
+  `res\app.rc` 放图标与版本信息）。**没有控制台版了**（旧的 `amdl.exe` / `src/main.cpp` / `src/ui.cpp` 已删除）；
+  `--init` / `--list` / `--info` / `--help` 由 `amdlg.exe` 在不开窗口的模式下处理（见 §3.4）。
 - 仅支持 Windows 10/11 + x64；没有 Linux/macOS 分支。
 
 ## 1. 源码地图
@@ -27,26 +26,24 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
 | `src/config.{h,cpp}` | `Settings` 结构 + `settings.ini` 读写（`load()` / `toText()` / `sampleText()` / `saveTo()`） |
 | `src/sites.{h,cpp}` | 站点注册表：解析仓库/rev/路径 → 下载 URL；tree/search API；自定义站点（`site.*` 键） |
 | `src/download.{h,cpp}` | 下载引擎 `Engine`：分块调度、多站点轮转、断点续传（`.part` + `.state`）、sha256 校验与**本地台账跳过**（`sha256.txt` / `<名>.sha256.txt` / 硬链接复用）、`snapshot()`、可重入的 `run()` 与 `requeueStoppedFiles()` |
-| `src/ui.{h,cpp}` | 控制台界面（ANSI/VT） |
-| `src/main.cpp` | 控制台入口、命令行解析 |
-| `src/gui.cpp` | GUI 入口 `wWinMain`、控件布局、下载线程、250ms 定时刷新 |
-| `res/app.rc`、`res/app.ico`、`res/resource.h` | 图标 + 版本信息（两个 exe 共用）；`IDI_APPICON = 101` |
+| `src/gui.cpp` | GUI 入口 `wWinMain`、控件布局、下载线程、250ms 定时刷新、命令行解析与无窗口模式（`--init/--list/--info`） |
+| `res/app.rc`、`res/app.ico`、`res/resource.h` | 图标 + 版本信息；`IDI_APPICON = 101` |
 | `tools/make-icon.ps1` | 程序化绘制图标（GDI+），生成 `res\app.ico` |
 | `build.ps1` | 主构建脚本（MSVC 优先，失败自动退回 clang++），自动 `rc` 资源 |
-| `CMakeLists.txt` | 同样产出 `amdl` + `amdlg` |
-| `test-gui.ps1` / `test-cli.ps1` | 自动化自检脚本（GUI / 控制台） |
+| `CMakeLists.txt` | 同样产出 `amdlg` |
+| `test-gui.ps1` | 自动化自检脚本（GUI；`--init` 也由它生成测试配置） |
 | `docs/` | 截图与文档 |
 
 ## 2. 常用命令
 
 ```powershell
-.\build.ps1                     # 产出 build\amdl.exe + build\amdlg.exe（MSVC 优先）
-.\build.ps1 -Gui                # 只编 GUI          -ConsoleOnly 只编控制台
+.\build.ps1                     # 产出 build\amdlg.exe（MSVC 优先）
 .\build.ps1 -Clang              # 用 clang++        -Debug 调试编译   -OutDir <目录>
 .\tools\make-icon.ps1           # 重新生成 res\app.ico（改图标时）
-.\test-cli.ps1                  # 控制台版回归（含下载 + sha256 + 断点续传冒烟）
-.\test-gui.ps1                  # GUI 版回归（枚举控件、模拟点击、停止→续传→校验）
+.\test-gui.ps1                  # GUI 回归（枚举控件、模拟点击、停止→续传→校验）
 .\test-gui.ps1 -InspectOnly     # 枚举主窗口 + 设置窗口控件（看 ID / 类名 / 文本）
+build\amdlg.exe --init -o D:\models -t 12   # 命令行写 settings.ini（不开窗口）
+build\amdlg.exe --list Qwen/Qwen2.5-0.5B-Instruct   # 只列文件，不下载
 ```
 
 CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config Release`。
@@ -93,7 +90,7 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - `cl` 不要传 `/Fo:"dir\"`（触发 D8003）。`build.ps1` 用 `cd /d <OutDir>` + `/Fe:` 的方式绕开。
 - 资源编译：`rc /fo build\app.res res\app.rc`，需要 SDK 的 `rc.exe`（`build.ps1` 会自动找 vswhere / Windows Kits）。
   PowerShell 函数里赋值脚本级变量必须用 `$script:name = ...`，否则构建函数看不到（图标曾经因此没链接）。
-- 覆盖 exe 前先杀掉正在运行的 `amdl.exe` / `amdlg.exe`，否则 `LNK1104`。
+- 覆盖 exe 前先杀掉正在运行的 `amdlg.exe`，否则 `LNK1104`。
 
 ### 3.4 GUI 相关
 
@@ -111,7 +108,7 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   （`onFileListDraw()` 处理 `NM_CUSTOMDRAW`：只画一条铺满单元格的彩色条、不写百分比数字，比例与颜色取自
   `g.fileFrac` / `g.fileKind`，只在数值变化时 `InvalidateRect` 那一格）。整体信息只有文件列表标题行（`IDC_LBL_FILES`）
   一行：整体速度 + 已完成/总大小 + 下载中/全部模型数。不要再为每个文件建进度条控件，
-  也不要在列表里用 `█░` 拼字符进度条（那是控制台版 `src/ui.cpp` 的做法）。
+  也不要在列表里用 `█░` 拼字符进度条（进度条是自绘矩形，不是字符）。
   自绘格注意两点：选中行**不要**填 `COLOR_HIGHLIGHT`（会在进度条四周留下一圈假边框，用淡蓝 `#D8ECFA`）；
   `CDDS_ITEMPOSTPAINT` 要自己补画该格并返回 `CDRF_SKIPDEFAULT`，`selectFile()` 只设 `LVIS_SELECTED`
   不设 `LVIS_FOCUSED`，否则 ListView 画的焦点框会套在进度条外面。
@@ -123,6 +120,13 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   “添加下载任务”对话框（`IDM_ADD_TASK`=2012 / 按钮 1500）也是隐藏的顶层窗口，打开时禁用主窗，
   `确定并下载`（1503）= 读出多行 EDIT（1502）后立即 `addTask()`，`取消`/Esc（1504 / `IDCANCEL`）关闭。
   消息循环里要对可见的 `hTaskDlg` 调 `IsDialogMessageW()`，否则 Tab/Enter/Esc 不工作。
+- **无窗口模式（`--help` / `--init` / `--list` / `--info`）**：`wWinMain` 在 `parseCmdLine()` 之后直接
+  调 `runHeadless()` 返回，**不创建窗口**。`amdlg.exe` 是 `/SUBSYSTEM:WINDOWS`，从 cmd 启动时没有控制台，
+  `ensureConsole()` 先 `AttachConsole(ATTACH_PARENT_PROCESS)`，再只对无效句柄 `freopen("CONOUT$")` ——
+  **标准句柄已经有效（`> out.txt` 重定向）时不要 freopen**，否则重定向会被顶掉。
+  `--init` 写 ini（配置文件路径：`--config` > exe 同目录 `settings.ini` > 当前目录 `settings.ini`）；
+  `--list` / `--info` 直接调 `SiteRegistry`/`Resolver`/`listSiteFiles` 打印，退出码 `0/1`，参数不合法是 `2`。
+  `test-gui.ps1` 用 `amdlg.exe --init` 生成测试配置，**必须 `Start-Process -Wait`**（GUI 子系统用 `&` 不会同步等待）。
 - **对话框里的“检测资源”（1506）**：`startProbe()` 起一个 detached `std::thread`（`probeWorker`，
   自带 `Settings` 拷贝 + 自己的 `SiteRegistry`/`Resolver`，**不碰 `g.sessions`、不下载**），结果写进
   `shared_ptr<ProbeState>`（`items`/`logs`/`done`），跑完 `PostMessage(WM_APP_PROBE_DONE)`（`WM_APP + 3`）；
@@ -242,6 +246,8 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ### 3.5 约定与数据
 
 - **退出码**：`0` 全部完成；`1` 存在失败项/无有效输入；`130` 被取消（可续传）。GUI 的退出码 = 引擎结果码。
+  无窗口模式（`--init/--list/--info`）也按这个约定：`--info` 有解析失败项时退出码 1，参数不合法（例如
+  `--sha256 zz`）退出码 2。
 - **断点文件**：下载目录下 `<文件名>.part` + `<文件名>.state`（JSON，记录每块状态）。删掉即从零重下。
   `.state` 里记了 `chunk` 大小，`Settings::chunkMB` **默认 64**（旧版 16），改分块大小后旧 `.state` 会被忽略并从头下载。
 - **sha256 台账**（`Settings::hashSkip`，ini 键 `hash_skip = 1`，默认开）：下完一个文件就把哈希写进
@@ -250,11 +256,11 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   （≤ `kMaxAutoHashBytes`=32MB 的本地文件现场算哈希，改过名也能认出；`kMaxLedgerHashBytes`=1GB 以上不写台账）。
   同名文件用 `checkLocalSha256()` 比对；不同名但同哈希同大小用 `reuseFromLedger()`（先 `CreateHardLinkW`，
   失败退回 `CopyFileW`；台账缺哈希时按大小补算，上限 16 个 / 8 GiB）。
-  期望哈希来自写法后缀 `org/仓库/文件#<64位十六进制>`（`Engine::stripHashSpec()`，**控制台与 GUI 都调它**）、
-  控制台 `--sha256 <hex>`（只对单文件写法生效）、站点自带的 `lfs.oid` / `Sha256`。
+  期望哈希来自写法后缀 `org/仓库/文件#<64位十六进制>`（`Engine::stripHashSpec()`，`gui.cpp::workerLoop` 要调它）、
+  `--sha256 <hex>`（只对单文件写法生效，见 `Session::shaOverride`）、站点自带的 `lfs.oid` / `Sha256`。
   `--no-hash-skip` / 取消勾选设置里的“sha256 台账跳过重复”= 完全不做台账比对、也不写台账。
 - **日志**：下载目录下的 `download.log`，与界面日志同源。
-- **`settings.ini`**：控制台 `--init` 写出当前设置；GUI 在下载目录/模型变化（含“添加下载任务”开始下载）、
+- **`settings.ini`**：`amdlg.exe --init` 写出当前设置（不开窗口）；GUI 在下载目录/模型变化（含“添加下载任务”开始下载）、
   关窗时自动写回，参数/站点/选项在设置窗口点 `确定` 或 `保存设置` 时写回（`--config` 指定过就写那个文件，否则写 exe 同目录）。
   列表型键用 `|` 分隔：`recent_dirs`、`last_models`。
 - **测试用的临时目录**：一律放系统临时目录（例如 `%TEMP%\opencode\amdl-*`），**不要把下载物、日志、exe 写进仓库**。
@@ -276,13 +282,14 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ## 5. 加功能的惯用位置
 
 - 新站点：`src/sites.cpp` 的内置站点表 + `settings.ini` 的 `site.<id>` / `site.<id>.tree` / `site.<id>.search`（GUI 会自动多出一个勾选框）。
-- 新命令行选项：`src/main.cpp`（控制台）与 `src/gui.cpp::parseCmdLine` + `CliOver` + `applyCliOverrides()`（GUI 预填，命令行优先于 ini）。
+- 新命令行选项：`src/gui.cpp::parseCmdLine` + `CliOver` + `applyCliOverrides()`（命令行优先于 ini）。
+  无窗口模式（`--init/--list/--info`）的实现在 `runHeadless()`，新增同类选项就加在那里 + `wWinMain` 的分发。
 - 新设置项：`Settings` 字段 → `config.cpp::load()` 解析 → `serialize()` 输出 → `gui.cpp` 的 `applySettingsToControls()` / `readControlsToSettings()`。
-- 引擎能力（例如新快照字段）：`Engine::snapshot` + `SnapFile`/`SnapChunk`，控制台 `src/ui.cpp` 与 GUI `syncFiles()/syncChunks()` 各自消费。
-- 哈希/跳过：写法后缀统一走 `Engine::stripHashSpec()`（`main.cpp` 的解析循环与 `gui.cpp::workerLoop` 都要调，
+- 引擎能力（例如新快照字段）：`Engine::snapshot` + `SnapFile`/`SnapChunk`，GUI 侧由 `syncFiles()/syncChunks()` 消费。
+- 哈希/跳过：写法后缀统一走 `Engine::stripHashSpec()`（`gui.cpp::workerLoop` 要调，
   拆出来的哈希覆盖到 `Resolved::sha256`）；台账读写全在 `download.cpp`（`ensureLedger/loadKnownSha256/scanLocalHashes/
-  recordKnownHash/checkLocalSha256/reuseFromLedger/sidecarPathFor`），开关是 `Settings::hashSkip`（控制台 `--no-hash-skip`、
-  设置窗 `IDC_OPT_HASHSKIP`=1204）。控制台专属选项（`--sha256`、`--list`）只加在 `main.cpp`，不必进 GUI 的 `CliOver`。
+  recordKnownHash/checkLocalSha256/reuseFromLedger/sidecarPathFor`），开关是 `Settings::hashSkip`（`--no-hash-skip`、
+  设置窗 `IDC_OPT_HASHSKIP`=1204）。`--sha256` 走 `Session::shaOverride`。
 - 任务级操作（例如“继续”）：菜单 `IDM_*` 与按钮 `IDC_*` 共用一个 `WM_COMMAND` 分支；跨会话聚合统计写在
   `stoppedFileCount()/sessionNeedsResume()` 这类小函数里，界面灰显与汇总行都读它们。同一个按钮要按选中行
   换动作/换文字时，文字变化写进缓存字段（`g.stopBtnText`）再 `SetWindowTextW`，别每帧重设。
@@ -291,14 +298,15 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 ## 6. 完成定义（改完代码必须做的事）
 
-1. `.\build.ps1` 两个 exe 都编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-cli.ps1`、`.\test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest` 通过
+1. `.\build.ps1` 编译成功（尽量也过一遍 `-Clang` 与 CMake）。
+2. `.\test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest` 通过
    （GUI 用例含：停止退出码 130 → 续传 → sha256 正确；停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；
    `-StopCancelTest` 验证**已经停止的行也能“取消”**（进程还活着时断点就消失、1400/1401 灰显、汇总行的 `已停止 N` 减掉）；
    多文件左侧行数与右侧 Tab 页数一致；停止后 1400 按钮文字变 `继续`、点一下在同一行上接着下、断点还在、
    可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下；`-ResolveRowTest` 验证解析期间左侧有
-   “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1）。
-   `.\test-cli.ps1 -ResumeTest` 另外验证 418MB 大文件的中断续传（网络极快时脚本会自动把 `--max-time` 压到 1 秒制造中断）。
+   “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1；`-ProbeTest` 验证对话框里的“检测资源 + 勾选下载”）。
+   418MB 大文件的中断续传由 `-ResumeTest` / 主流程（`--max-time`）覆盖，网络极快时脚本会自动把 `--max-time`
+   压到 1 秒制造中断。
    `test-gui.ps1` 现在把每项检查记进 `Check`，末尾打印 `=== 结果汇总 ===`（`共 N 项检查，M 项不符合期望`），
    **任何一项 FAIL 退出码就是 1**；别把断言写成只 `Write-Host !! …` 的软提示（日志一长就看不出来）。
    主界面的“下载中”采样窗口给到 44 秒并在 `1400` 亮起 + 分块列表有条目后**立刻**去点停止
@@ -311,9 +319,10 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 
 - 纯文件名先查 `src/sites.cpp` 的 `kKnownRepoRules`（ComfyUI 重打包仓库名与文件名不一致，HF 仓库搜索搜不到），
   未命中才走 hf/hf-mirror 的搜索 API；ModelScope 无公开搜索。
-- `--list` / `--info` 只在控制台版有，GUI 版没有。
+- `--list` / `--info` / `--init` 由 `amdlg.exe` 的无窗口模式处理：从 cmd 启动时先 `AttachConsole(ATTACH_PARENT_PROCESS)`
+  才看得到输出（双击启动没有控制台，静默）；重定向（`> out.txt`）时不会去 `freopen("CONOUT$")`。
 - 只支持 HTTPS（WinHTTP）；私有/gated 仓库需 `--token`，ModelScope 登录态不支持。
-- GUI 没有 ANSI 刷新界面，进度靠左侧列表（自绘进度条）+ 文件列表标题汇总行 + 日志窗格。
+- 没有控制台实时刷新界面（`amdl.exe` 已删除），进度靠 GUI 左侧列表（自绘进度条）+ 文件列表标题汇总行 + 日志窗格。
 - sha256 台账只在**下载目录内**找文件，且**只有 ≤ 32MB 的新本地文件会现场算哈希**：用户手动放进来的
   大模型（几百 MB、没有台账记录）认不出来，会照样下一遍 —— 这是有意的（扫盘算哈希太慢）。
   同名文件本来就有“同大小即跳过”的旧行为兜底；台账里记过的文件（自己下过的）换名也能复用。

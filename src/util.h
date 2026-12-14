@@ -18,7 +18,6 @@ namespace u {
 std::string wideToUtf8(const std::wstring& w);
 std::wstring utf8ToWide(const std::string& s);
 void enableUtf8Console();
-bool consoleTryEnableAnsi();
 
 // ---------- 字符串 ----------
 std::string trim(const std::string& s);
@@ -33,9 +32,6 @@ std::string replaceAll(std::string s, const std::string& from, const std::string
 // 通配符匹配（大小写不敏感，支持 * 与 ?）
 bool wildcardMatch(const std::string& pattern, const std::string& text);
 std::string urlEncode(const std::string& s);
-// 去掉 ANSI 控制字符后的可见宽度
-int visibleWidth(const std::string& s);
-std::string padOrTruncate(const std::string& s, int width);
 
 // ---------- 路径 ----------
 std::string baseName(const std::string& path);

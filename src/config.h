@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 
-// 默认下载目录：exe 所在目录下的 downloads（GUI 与控制台共用）
+// 默认下载目录：exe 所在目录下的 downloads
 std::string defaultDownloadDir();
 
 struct Settings {
@@ -22,7 +22,6 @@ struct Settings {
   int connectTimeoutSec = 15;
   int readTimeoutSec = 45;
   int maxRetries = 6;
-  int maxChunkLines = 16;  // 界面中每个文件显示的分块行数
   int maxTimeSec = 0;      // >0: 到时间自动停止（可续传）
 
   bool resume = true;
@@ -30,8 +29,6 @@ struct Settings {
   bool force = false;
   bool verifyTls = true;
   bool systemProxy = true;
-  bool asciiUi = false;
-  bool uiColor = true;
   bool verifySha256 = true;
   bool treeLayout = false;  // 按 仓库/路径 保存
   // 下载前先比对本地文件的 sha256（台账 <下载目录>\sha256.txt + 每个文件旁的 .sha256.txt）：

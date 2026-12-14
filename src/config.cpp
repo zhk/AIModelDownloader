@@ -107,15 +107,12 @@ bool Config::load(const std::string& iniPath) {
     else if (key == "connect_timeout_sec") st.connectTimeoutSec = toInt(val, st.connectTimeoutSec, errors, key);
     else if (key == "read_timeout_sec") st.readTimeoutSec = toInt(val, st.readTimeoutSec, errors, key);
     else if (key == "max_retries") st.maxRetries = toInt(val, st.maxRetries, errors, key);
-    else if (key == "max_chunk_lines") st.maxChunkLines = toInt(val, st.maxChunkLines, errors, key);
     else if (key == "max_time_sec") st.maxTimeSec = toInt(val, st.maxTimeSec, errors, key);
     else if (key == "resume") st.resume = toBool(val, st.resume);
     else if (key == "skip_existing") st.skipExisting = toBool(val, st.skipExisting);
     else if (key == "force") st.force = toBool(val, st.force);
     else if (key == "verify_tls") st.verifyTls = toBool(val, st.verifyTls);
     else if (key == "system_proxy") st.systemProxy = toBool(val, st.systemProxy);
-    else if (key == "ascii_ui") st.asciiUi = toBool(val, st.asciiUi);
-    else if (key == "ui_color") st.uiColor = toBool(val, st.uiColor);
     else if (key == "verify_sha256") st.verifySha256 = toBool(val, st.verifySha256);
     else if (key == "hash_skip") st.hashSkip = toBool(val, st.hashSkip);
     else if (key == "tree_layout") st.treeLayout = toBool(val, st.treeLayout);
@@ -185,10 +182,7 @@ static std::string serialize(const Settings& st) {
   str("recent_dirs", joinPipe(st.recentDirs));
   t += "# 上次输入的模型（界面自动记录，用 | 分隔）\n";
   str("last_models", st.lastModels);
-  t += "\n# 界面：每个文件显示的分块行数；纯 ASCII 界面；颜色；>0 表示到时间自动停止\n";
-  num("max_chunk_lines", st.maxChunkLines);
-  flag("ascii_ui", st.asciiUi);
-  flag("ui_color", st.uiColor);
+  t += "\n# 界面：>0 表示到时间自动停止（可续传）\n";
   num("max_time_sec", st.maxTimeSec);
   t += "\n# 目录下载时的文件过滤（逗号分隔的通配符），留空 = 模型权重+配置全部下载\n";
   str("include", st.includeGlob);

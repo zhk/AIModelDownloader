@@ -36,20 +36,6 @@ void enableUtf8Console() {
   SetConsoleCP(CP_UTF8);
 }
 
-bool consoleTryEnableAnsi() {
-  HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-  if (h == nullptr || h == INVALID_HANDLE_VALUE) return false;
-  DWORD mode = 0;
-  if (!GetConsoleMode(h, &mode)) return false;  // 重定向到文件
-  mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
-  if (!SetConsoleMode(h, mode)) {
-    mode &= ~(ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN);
-    SetConsoleMode(h, mode);
-    return false;
-  }
-  return true;
-}
-
 // ---------------- 字符串 ----------------
 
 static const char* kSpace = " \t\r\n";
@@ -168,73 +154,6 @@ std::string urlEncode(const std::string& s) {
     }
   }
   return out;
-}
-
-int visibleWidth(const std::string& s) {
-  int w = 0;
-  size_t i = 0;
-  while (i < s.size()) {
-    unsigned char c = (unsigned char)s[i];
-    int len = 1;
-    unsigned cp = c;
-    if (c >= 0xF0) {
-      len = 4;
-      cp = c & 0x7;
-    } else if (c >= 0xE0) {
-      len = 3;
-      cp = c & 0xF;
-    } else if (c >= 0xC0) {
-      len = 2;
-      cp = c & 0x1F;
-    } else if (c < 0x80) {
-      cp = c;
-    }
-    for (int k = 1; k < len && i + k < s.size(); ++k) cp = (cp << 6) | ((unsigned)s[i + k] & 0x3F);
-    i += (size_t)len;
-    if (cp >= 0x1100 &&
-        (cp <= 0x115F || (cp >= 0x2E80 && cp <= 0xA4CF) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
-         (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
-         (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6)))
-      w += 2;
-    else
-      w += 1;
-  }
-  return w;
-}
-
-std::string padOrTruncate(const std::string& s, int width) {
-  if (width <= 0) return std::string();
-  if (s.empty()) return std::string((size_t)width, ' ');
-  if (startsWith(s, "\x1b[")) {
-    // 含 ANSI 颜色序列：按可见宽度处理
-    if (visibleWidth(s) <= width) return s;
-  }
-  if (visibleWidth(s) <= width) return s + std::string((size_t)(width - visibleWidth(s)), ' ');
-  // 截断：保留尾部省略号
-  std::string out;
-  int w = 0;
-  size_t i = 0;
-  while (i < s.size() && w < width - 1) {
-    unsigned char c = (unsigned char)s[i];
-    int len = 1;
-    unsigned cp = c;
-    if (c >= 0xF0) {
-      len = 4;
-      cp = c & 0x7;
-    } else if (c >= 0xE0) {
-      len = 3;
-      cp = c & 0xF;
-    } else if (c >= 0xC0) {
-      len = 2;
-      cp = c & 0x1F;
-    }
-    int cw = (cp >= 0x1100) ? 2 : 1;
-    if (w + cw > width - 1) break;
-    out.append(s, i, (size_t)len);
-    w += cw;
-    i += (size_t)len;
-  }
-  return out + "..";
 }
 
 // ---------------- 路径 ----------------

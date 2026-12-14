@@ -28,6 +28,19 @@
 
 ### 变更
 
+- **去掉控制台版，只保留图形界面（`amdlg.exe`）**：删除 `src/main.cpp`、`src/ui.cpp`、`src/ui.h` 与
+  `test-cli.ps1`，`build.ps1` / `CMakeLists.txt` 都只编一个 `/SUBSYSTEM:WINDOWS` 目标。
+  原先控制台独占的能力**没有丢**，都搬进 `amdlg.exe` 的“无窗口模式”（不开窗口、打印完就退出）：
+  - `--help`：打印写法与全部选项（从 cmd 启动才看得到输出：`AttachConsole(ATTACH_PARENT_PROCESS)`，
+    重定向 `> out.txt` 时不去 `freopen("CONOUT$")`，不会把重定向顶掉）。
+  - `--init`：写出 `settings.ini`（`--config` 指定路径 > exe 同目录 > 当前目录），命令行选项照旧先覆盖。
+  - `--list` / `--info`：直接调 `SiteRegistry`/`Resolver`/`listSiteFiles` 打印，不下载；`--info` 有解析失败项退出码 1，
+    参数不合法（例如 `--sha256 zz`）退出码 2。
+  - `--sha256 <hex>`、`--repo/--file`、`--log`、`--no-hash-skip` 也补进了 `amdlg.exe` 的解析器：
+    `--sha256` 只在写法解析出**一个**文件时生效（多文件写法请写 `写法#sha256`，否则日志给出提示），
+    `--repo` + `--file` 会拼成一条追加写法。
+  - `test-gui.ps1` 生成测试配置改用 `amdlg.exe --init`（GUI 子系统不等待，必须 `Start-Process -Wait`）。
+  - 控制台专用的设置项 `max_chunk_lines` / `ascii_ui` / `ui_color` 及 `util` 里的 ANSI/列宽辅助函数一并删除。
 - **“继续”不再单独占一个按钮**：主界面顶部（`+ 添加下载任务` 右边）的 `继续 (N)` 按钮移除
   （控件 ID 1505 停用、编号保留，只作右键菜单“继续下载”的命令号）。改为**复用文件列表标题行的
   `停止` 按钮（IDC_STOP_FILE = 1400）**：选中“下载中 / 等待 / 校验中”的行时它是 `停止`，
@@ -60,7 +73,7 @@
 - 解析不出文件的会话，日志不再提示“选中那一行点继续”（断点根本不存在），改成
   `没有解析出可下载的文件：检查写法是否正确、是否需要 token，改好后重新添加任务`。
 - `build.ps1 -OutDir <相对路径>`（例如 `-OutDir build_clang`）修好：以前 `cd /d <OutDir>` 之后
-  clang 的 `-o build_clang\amdl.exe` 会指到 `build_clang\build_clang\`，`rc` 报 `RC1109`、
+  clang 的 `-o build_clang\amdlg.exe` 会指到 `build_clang\build_clang\`，`rc` 报 `RC1109`、
   链接报 `LNK1104`；现在把 `-OutDir` 先解析成绝对路径。
 
 ### 修复

@@ -2,10 +2,11 @@
 
 AI 大模型文件下载工具：按模型文件名/仓库名，从 **HuggingFace / hf-mirror / 魔搭 ModelScope** 等多个站点
 **多线程 + 分块 + 多站点并行**下载到指定目录。界面实时显示每个文件、每个分块的进度与整体进度。
-提供 **控制台版 `amdl.exe`** 和 **Win32 图形界面版 `amdlg.exe`** 两个可执行文件。
+只有 **Win32 图形界面版 `amdlg.exe`** 一个可执行文件（旧的 `amdl.exe` 控制台版已删除）；
+`--init` / `--list` / `--info` / `--help` 由 `amdlg.exe` 在不开窗口的模式下处理。
 
 - 语言：纯 C++20，**只依赖 Windows 自带 API**（WinHTTP + bcrypt + Win32/公共控件），无第三方库
-- 断点续传：Ctrl+C / 点“停止” / 断线后，重新运行同一命令即可从中断的分块继续；图形界面**不用重新添加任务**，
+- 断点续传：点“停止”/ `--max-time` 到点 / 断线后，原任务保留断点；图形界面**不用重新添加任务**，
   选中停下那一行，原地的 `停止` 按钮会变成 `继续`，点一下就在同一行接着下
 - 多站点轮转：7 个分块会同时从 hf / hf-mirror / modelscope 拉取，哪个快用哪个；失败自动切换站点重试
 - 完整性：自动使用站点提供的 sha256 校验（HF `lfs.oid` / ModelScope `Sha256`），写法后面还能挂 `#<sha256>` 手工指定
@@ -31,15 +32,16 @@ AI 大模型文件下载工具：按模型文件名/仓库名，从 **HuggingFac
 
 ## 界面示例
 
+主界面分三块：上面是下载目录与日志，下面左边是文件列表（文件名 / 状态 / 进度条 / 速度 / 剩余 / 分块），
+右边每个文件一个 Tab，页内只列**未完成**的分块（下载中 → 等待 → 失败）：
+
 ```
-AI 模型下载器  总进度 [████████████░░░░░░░░░░]  61.4%  962.1 MB/1.53 GB  14.2 MB/s  连接 8  分块 58/96  剩余 00:41
- 下载 Qwen/Qwen2.5-0.5B-Instruct/model.safetensors [██████████░░░░░░░░░░]  52.3%  492.5 MB/942.1 MB  8.1 MB/s 分块 25/48 [hf,hf-mirror,modelscope]
-   #01 [████████████████] 100.0% 16.00 MB/16.00 MB 完成 @hf
-   #02 [████████████████] 100.0% 16.00 MB/16.00 MB 完成 @hf-mirror
-   #03 [██████████░░░░░░]  63.1% 10.10 MB/16.00 MB 下载中 @modelscope
-   … 还有 45 个分块未显示
- 下载 Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json      [████████████████] 100.0% 6.71 MB/6.71 MB 2.1 MB/s 分块 7/7 [hf,hf-mirror]
-   Ctrl+C 停止（已完成的分块会保存，可再次运行续传）
+文件列表标题行：整体速度 14.2 MB/s   已完成 962.1 MB / 1.53 GB   下载中 1 / 全部 2   已停止 1
+┌ 文件                                 状态        进度         速度        剩余     分块
+│ Qwen/Qwen2.5-0.5B-Instruct/model.…  下载中      ████████████░░  8.1 MB/s   00:41    25/48
+│ Qwen/Qwen2.5-0.5B-Instruct/token…   已停止      ████████░░░░░░  --         --       5/7
+└
+右侧 Tab：分块 #03  下载中 63.1%  10.10 MB/16.00 MB  @modelscope
 ```
 
 ## 图形界面版（`build\amdlg.exe`）
@@ -75,7 +77,7 @@ SysTabControl32 / SysLink），不用任何 GUI 库；每个文件的进度直�
 
 菜单：`文件`（选择/打开下载目录、设置…、退出）、`下载`（添加下载任务…、继续已停止/失败的任务）、`视图`（清空日志显示）、`帮助`（关于）。
 
-命令行选项与控制台版同名，只用于预填界面（全部可选）：
+命令行选项只用于预填界面（全部可选）：
 
 ```powershell
 build\amdlg.exe                                        # 直接双击启动，点“添加下载任务”输入模型
@@ -88,8 +90,8 @@ build\amdlg.exe --config D:\cfg\settings.ini                              # 用�
 - `--autostart`：启动后直接把命令行里的模型加入下载任务并开始（没有命令行模型时用“记住的上次模型”）；`--exit-done`：下载结束后自动关窗
   （退出码 = 结果码，便于脚本 / 计划任务）；两者同时用时若模型为空不会弹框，直接以退出码 1 结束
 - `--out / -t / -c / -s / -i / --token / --rev / --tree / --force / --no-resume / --no-verify / --max-time`
-  都会预填到设置窗口的对应控件，打开 `文件 → 设置…` 后仍可手工修改（`--sha256` / `--no-hash-skip`
-  是控制台专属；GUI 用设置窗口的 `sha256 台账跳过重复` 勾选框或 ini 里的 `hash_skip`）
+  都会预填到设置窗口的对应控件，打开 `文件 → 设置…` 后仍可手工修改（`--sha256` 只对单文件写法生效；
+  台账跳过也可以直接在设置窗口取消勾选，或 ini 里 `hash_skip = 0`）
 - 每个文件单独控制：在文件列表里选中某一行再点 `停止`（保留 `.part/.state` 可续传），或点 `取消`
   删除它的 `.part/.state`（**会先弹确认框，默认按钮是“否”**）；两个按钮平时灰显，选中可操作的行才变亮；
   右键菜单提供同样两项。**已经停止 / 失败的文件照样可以 `取消`**（断点当时就被删掉、状态列变 `已取消`、
@@ -139,14 +141,12 @@ last_models = Qwen/Qwen2.5-0.5B-Instruct|TheBloke/Llama-2-7B-Chat-GGUF
 只需要 Visual Studio（MSVC）或 LLVM（clang++）+ Windows SDK：
 
 ```powershell
-.\build.ps1              # 一次编译两个：build\amdl.exe（控制台）+ build\amdlg.exe（图形界面）
-.\build.ps1 -Gui         # 只编译图形界面版
-.\build.ps1 -ConsoleOnly # 只编译控制台版
+.\build.ps1              # 编译：产出 build\amdlg.exe（图形界面）
 .\build.ps1 -Clang       # 指定 clang++（默认优先 cl.exe，失败自动改用 clang++）
 .\build.ps1 -Debug       # 调试编译
 ```
 
-产物：`build\amdl.exe`（控制台）、`build\amdlg.exe`（GUI，`/SUBSYSTEM:WINDOWS` + `wWinMain`），两个都带图标和版本信息。
+产物：`build\amdlg.exe`（GUI，`/SUBSYSTEM:WINDOWS` + `wWinMain` + `wWinMainCRTStartup`），带图标和版本信息。
 
 图标（`res\app.ico`，蓝色下载箭头 + 底部三段分块）由脚本程序化绘制，不需要任何图像工具：
 
@@ -155,20 +155,18 @@ last_models = Qwen/Qwen2.5-0.5B-Instruct|TheBloke/Llama-2-7B-Chat-GGUF
 .\tools\make-icon.ps1 -PreviewDir x        # 顺便输出各尺寸 PNG，便于肉眼检查
 ```
 
-`build.ps1` 会自动调用 SDK 的 `rc.exe` 把 `res\app.rc` 编成 `build\app.res` 并链接进两个 exe（找不到 `rc.exe`
+`build.ps1` 会自动调用 SDK 的 `rc.exe` 把 `res\app.rc` 编成 `build\app.res` 并链接进 exe（找不到 `rc.exe`
 时只影响图标和版本信息，功能照常编译）。
 
-手动编译（clang++，两个目标；在“开发者命令提示符”里执行最省事）：
+手动编译（clang++；在“开发者命令提示符”里执行最省事）：
 
 ```
-clang++ -std=c++20 -O2 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -o build\amdl.exe  src\util.cpp src\json.cpp src\http.cpp src\log.cpp src\config.cpp src\sites.cpp src\download.cpp src\ui.cpp src\main.cpp build\app.res -lwinhttp -lbcrypt
-
 clang++ -std=c++20 -O2 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -o build\amdlg.exe src\util.cpp src\json.cpp src\http.cpp src\log.cpp src\config.cpp src\sites.cpp src\download.cpp src\gui.cpp build\app.res -lwinhttp -lbcrypt -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -Xlinker /SUBSYSTEM:WINDOWS,6.00 -Xlinker /ENTRY:wWinMainCRTStartup
 ```
 
 （`build\app.res` 由 `rc /fo build\app.res res\app.rc` 生成，可省略，省略后只是没有图标和版本信息。）
 
-手动编译（MSVC cl，**必须加 `/utf-8`**，否则中文注释会被 GBK 代码页误解；GUI 版加 `/SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup`）：
+手动编译（MSVC cl，**必须加 `/utf-8`**，否则中文注释会被 GBK 代码页误解；必须 `/SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup`）：
 
 ```
 cl /nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE ^
@@ -176,7 +174,7 @@ cl /nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /D
    /link /SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup winhttp.lib bcrypt.lib comctl32.lib shell32.lib user32.lib gdi32.lib ole32.lib
 ```
 
-CMake（会同时生成 `amdl` 与 `amdlg`）：
+CMake（生成 `amdlg`）：
 
 ```powershell
 cmake -S . -B build_cmake
@@ -186,9 +184,7 @@ cmake --build build_cmake --config Release
 ### 自测脚本
 
 ```powershell
-.\test-cli.ps1                  # 控制台版回归：帮助 / --init / 下载+sha256 / 跳过 / --list / --info / 错误路径 / --tree / 自定义站点 / sha256 台账
-.\test-cli.ps1 -ResumeTest      # 额外做 418MB 大文件“中断 -> 续传 -> 校验”（耗流量）
-.\test-gui.ps1                  # GUI 回归：枚举控件 / 保存设置 / 添加任务 / 按文件停止(130) / 续传 / 自动保存项
+.\test-gui.ps1                  # 回归：枚举控件 / 保存设置 / 添加任务 / 按文件停止(130) / 续传 / 自动保存项
 .\test-gui.ps1 -InspectOnly     # 枚举主窗口 + 设置窗口 + 添加下载任务对话框控件（看 ID、类名、文本）
 .\test-gui.ps1 -Shot gui.png    # 顺带保存主界面截图（PrintWindow）
 .\test-gui.ps1 -SettingsShot settings.png -PerFileTest -MultiTabTest
@@ -200,13 +196,18 @@ cmake --build build_cmake --config Release
 .\test-gui.ps1 -ProbeTest       # 添加下载任务里“检测资源”：清单出来后可勾选，只下勾上的文件
 ```
 
-两个脚本都把下载物写到系统临时目录，退出码 `0` 表示全部用例通过。细节与基线见 `docs\TESTING.md`。
+脚本把下载物写到系统临时目录，退出码 `0` 表示全部用例通过。细节与基线见 `docs\TESTING.md`。
 
-## 用法（控制台版 `build\amdl.exe`）
+## 命令行参数（`build\amdlg.exe`）
 
 ```powershell
-build\amdl.exe [选项] [模型文件...]
+build\amdlg.exe [选项] [模型文件...]
 ```
+
+- **不带 `--init/--list/--info` 就是图形界面**；给了模型会预填到“添加下载任务”对话框，点 `确定并下载` 开始。
+- 脚本/无人值守用 `--autostart --exit-done`：启动就下载，下完自动退出（退出码同原来）。
+- `--init` / `--list` / `--info` / `--help` 不开窗口，直接写文件 / 打印后退出（从 cmd 启动时才有输出，
+  双击启动没有控制台）。
 
 模型文件支持 4 种写法：
 
@@ -221,34 +222,34 @@ build\amdl.exe [选项] [模型文件...]
 这份哈希会当作“期望值”去比对本地文件与下载结果，**本地（包括改过名的）已经有同样内容的文件就不再下载**，
 详见下面《跳过重复下载（sha256 台账）》。
 
-一次给多个模型：重复写参数即可，界面会显示每个文件与总进度。
+一次给多个模型：重复写参数即可（对话框里一行一个），列表会显示每个文件与总进度。
 
 ```powershell
-# 单个文件，12 线程（默认 64MB 分块）
-build\amdl.exe Qwen/Qwen2.5-0.5B-Instruct/model.safetensors -o E:\models -t 12
+# 单个文件，12 线程（默认 64MB 分块）——打开界面并预填，点“确定并下载”开始
+build\amdlg.exe Qwen/Qwen2.5-0.5B-Instruct/model.safetensors -o E:\models -t 12
 
-# 整个仓库里的 gguf，只用镜像站 + 魔搭
-build\amdl.exe TheBloke/Llama-2-7B-Chat-GGUF --include "*.gguf" -s hf-mirror,modelscope -o D:\gguf
+# 整个仓库里的 gguf，只用镜像站 + 魔搭（同样是先预填界面）
+build\amdlg.exe TheBloke/Llama-2-7B-Chat-GGUF --include "*.gguf" -s hf-mirror,modelscope -o D:\gguf
 
-# 多个模型 + 总进度
-build\amdl.exe Qwen/Qwen2.5-0.5B-Instruct/model.safetensors Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json -o E:\models
+# 脚本/无人值守：立刻开始，下完自动退出
+build\amdlg.exe Qwen/Qwen2.5-0.5B-Instruct/model.safetensors -o E:\models --autostart --exit-done
 
-# 先看看仓库里有什么 / 各站点是否可用
-build\amdl.exe --list  Qwen/Qwen2.5-0.5B-Instruct
-build\amdl.exe --info  Qwen/Qwen2.5-0.5B-Instruct/model.safetensors
+# 先看看仓库里有什么 / 各站点是否可用（不开窗口）
+build\amdlg.exe --list  Qwen/Qwen2.5-0.5B-Instruct
+build\amdlg.exe --info  Qwen/Qwen2.5-0.5B-Instruct/model.safetensors
 
 # 只给文件名：先按内置规则定位仓库（如 FastH3 重打包权重），再回退到文件名搜索
-build\amdl.exe --info  fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors
+build\amdlg.exe --info  fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors
 
 # 只下载 HuggingFace 上需要 token 的模型
-build\amdl.exe meta-llama/Llama-3.2-1B --token hf_xxx     # 或设环境变量 HF_TOKEN
+build\amdlg.exe meta-llama/Llama-3.2-1B --token hf_xxx --autostart --exit-done   # 或设环境变量 HF_TOKEN
 
 # 已经下过一遍（哪怕文件改过名）就不重复下载：把已知 sha256 一起写上
-build\amdl.exe "Qwen/Qwen2.5-0.5B-Instruct/merges.txt#599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3" -o E:\models
-build\amdl.exe Qwen/Qwen2.5-0.5B-Instruct/merges.txt --sha256 599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3 -o E:\models
+build\amdlg.exe "Qwen/Qwen2.5-0.5B-Instruct/merges.txt#599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3" -o E:\models --autostart --exit-done
+build\amdlg.exe Qwen/Qwen2.5-0.5B-Instruct/merges.txt --sha256 599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3 -o E:\models --autostart --exit-done
 ```
 
-无参数运行进入交互模式（逐项询问模型名、目录、线程数、分块大小、站点）。
+图形界面里的操作则是：点 `+ 添加下载任务` → 一行一个写法（需要的话点 `检测资源` 勾选具体文件）→ `确定并下载`。
 
 ### 常用选项
 
@@ -259,6 +260,9 @@ build\amdl.exe Qwen/Qwen2.5-0.5B-Instruct/merges.txt --sha256 599bab54075088774b
                      想给中小文件更多连接就调小，例如 -c 8）
 -s, --sites A,B      站点列表，默认 hf,hf-mirror,modelscope
 -i, --include GLOBS  仓库/通配符下载时的文件过滤，逗号分隔
+-r, --repo REPO      指定仓库（配合 --file）
+-f, --file PATH      指定仓库内文件路径
+    --rev REV        指定修订版
     --tree           按 仓库/路径 建子目录（默认扁平存放，同名冲突自动改目录）
     --force          覆盖已存在文件
     --no-resume      不使用断点续传
@@ -267,24 +271,27 @@ build\amdl.exe Qwen/Qwen2.5-0.5B-Instruct/merges.txt --sha256 599bab54075088774b
                      只对“这个写法只解析出一个文件”的情况生效，多文件写法请在每一项后面写 #sha256
     --no-hash-skip   关掉本地 sha256 台账比对（默认开启；关掉后只有同名同大小的文件会被跳过）
     --max-time N     N 秒后自动停止（用于定时下载，进度已保存可续传）
-    --list / --info  只列文件 / 只探测站点，不下载
-    --ui / --no-ui   强制/禁用刷新式界面（脚本、日志里建议 --no-ui）
+    --log PATH       日志文件（默认 <下载目录>\download.log）
+    --autostart      启动后直接开始下载命令行给的模型
+    --exit-done      下载结束后自动退出（配合 --autostart，适合脚本）
+    --list / --info  只列文件 / 只探测站点，不下载（不开窗口）
     --init           写出 settings.ini（含当前设置，命令行选项会先覆盖默认值）
 ```
 
 ### 配置文件 `settings.ini`
 
 ```powershell
-build\amdl.exe  --init                      # 在当前目录写出 settings.ini
-build\amdl.exe  --init -o E:\models -t 12   # 先覆盖再写出
-build\amd*.exe  --config path\to\settings.ini ...
+build\amdlg.exe --init                      # 在当前目录写出 settings.ini
+build\amdlg.exe --init -o E:\models -t 12   # 先覆盖再写出
+build\amdlg.exe --config path\to\settings.ini ...
 ```
 
-GUI 版设置窗口里的“保存设置 / 载入设置”按钮读写同一个文件，写出的就是界面上当前生效的值。
+GUI 版设置窗口里的“保存设置 / 载入设置”按钮读写同一个文件，写出的就是界面上当前生效的值
+（正常使用时界面会自己写回，不用手动 `--init`）。
 
 关键项：`out_dir`、`threads`、`chunk_mb`、`sites`、`include`、`token`、
 `max_retries`、`connect_timeout_sec`、`read_timeout_sec`、`verify_sha256`、`resume`、`skip_existing`、`tree_layout`、
-`hash_skip`、`max_chunk_lines`、`max_time_sec`、`ascii_ui`、`ui_color`、`proxy`、`system_proxy`、`verify_tls`、`user_agent`，
+`hash_skip`、`max_time_sec`、`proxy`、`system_proxy`、`verify_tls`、`user_agent`，
 以及自定义站点：
 
 ```ini
@@ -330,11 +337,11 @@ GUI 里点 `停止`（或填了 `停止秒` / `--max-time` 到点自动停）之
 
 | 途径 | 写法 |
 | --- | --- |
-| 控制台写法后缀 | `org/仓库/文件#<64位十六进制>`，例：`Qwen/…/merges.txt#599bab…f5e3`（GUI 的任务输入框同样支持，一行一个） |
-| 控制台选项 | `--sha256 <hex>`（只对该写法解析出的那一个文件生效） |
+| 写法后缀（对话框输入框与命令行都支持） | `org/仓库/文件#<64位十六进制>`，例：`Qwen/…/merges.txt#599bab…f5e3` |
+| 命令行 `--sha256 <hex>` | 只对该写法解析出的那一个文件生效（多文件写法请用后缀） |
 | 不用写哈希 | 站点自己给了 sha256（HF `lfs.oid` / ModelScope `Sha256`）时会自动利用；没给哈希的文件下完自己算一遍记进台账 |
 
-关闭这一机制：设置窗口取消勾选 `sha256 台账跳过重复`，控制台加 `--no-hash-skip`，ini 里 `hash_skip = 0`。
+关闭这一机制：设置窗口取消勾选 `sha256 台账跳过重复`，命令行加 `--no-hash-skip`，ini 里 `hash_skip = 0`。
 关掉之后只剩“同名 + 同大小就跳过”的旧行为，也不再写台账。`--force` / `覆盖已存在文件` 无论如何都会重下。
 
 ## 测试结论（本机实测）
@@ -354,9 +361,11 @@ GUI 里点 `停止`（或填了 `停止秒` / `--max-time` 到点自动停）之
 | 不存在的文件 | 三个站点都报告 `HTTP 404 未找到`，退出码 1 |
 | 自定义站点（`site.hf2 = …`、`site.x.tree = …`） | 探测、列文件与下载均正常 |
 | 仅魔搭站点下载 195MB `pytorch_model.bin`（8 分块并行） | 完成，sha256 与站点一致 |
-| 直接 URL 写法 + `--ascii` 界面 | 正常 |
-| 交互模式（逐项输入模型名/目录/线程/分块） | 正常 |
-| cl(MSVC, `/utf-8`) / clang++ / CMake 三种编译 | 均通过（两个 exe 都生成） |
+| 直接 URL 写法（`--autostart --exit-done`） | 正常 |
+| cl(MSVC, `/utf-8`) / clang++ / CMake 三种编译 | 均通过（生成 `amdlg.exe`） |
+| 无窗口模式 `--help` / `--init` | 从 cmd 启动能看到帮助；`--init --config x.ini -o … -c 4 -t 6 -s hf,hf-mirror` 退出码 0，写出的 ini 里 `out_dir/threads/chunk_mb/sites/hash_skip` 与参数一致 |
+| 无窗口模式 `--list` / `--info` | `--list -i *.onnx Xenova/bert-base-uncased` 退出码 0，列出 8 个 onnx（含 `92b66126e73e6667`）；`--info tokenizer.json` 打印 6.71 MB 与 hf / hf-mirror 两个来源；`--sha256 zz` 退出码 2 |
+| `--sha256` 走 GUI 下载链路 | `--autostart --exit-done --sha256 c0382117…87539` 退出码 0，日志 `按 --sha256 比对` + `sha256 校验通过`，文件 7 031 645 字节、哈希一致 |
 | **GUI**：主窗口 + 独立设置窗口控件 | 主窗口 **6** 个 Button（`浏览…` / `打开目录` / `最近…` / `+ 添加下载任务` / `停止`(选中停止行会变 `继续`) / `取消`) + 2 Edit + 3 Static + 1 ListView + 1 Tab，**已经没有独立的“继续”按钮**；设置窗口含 5 参数 + 站点勾选 + 5 选项 + 保存/载入/确定/取消；Per-Monitor v2 缩放正常 |
 | **GUI**：脚本发 `WM_COMMAND` 模拟“添加下载任务 → 确定并下载” | 确定后立即开始，汇总行显示整体速度、已完成/总大小与 `下载中 x / 全部 y`；按文件停止后退出码 130，`.part/.state` 保留 |
 | **GUI**：停止后重启续传 418MB `model.onnx`（105 块） | 续传完成，sha256 `92b66126…3cbf35` |
@@ -373,8 +382,6 @@ GUI 里点 `停止`（或填了 `停止秒` / `--max-time` 到点自动停）之
 | **GUI**：通配符 `Xenova/bert-base-uncased/*.onnx` | 解析出 6 个文件，左侧 6 行 / 右侧 6 个 Tab 一一对应 |
 | **GUI**：对话框里“检测资源”再勾选（`-ProbeTest`，写法 `Xenova/bert-base-uncased/*.json`） | 点 `检测资源` 后清单 **6 行**、状态行 `检测到 6 个文件，已勾选 6 个`（默认全勾）；点 `全不选` → `已勾选 0 个`，此时点 `确定并下载` 弹提示、对话框不关、主列表 0 行；点 `全选` 回到 `已勾选 6 个`，再点 `确定并下载` → 主列表 **6 行**，日志 `按勾选的 6 个文件添加任务` + `按检测结果下载 6 个文件`，6 个 json 全部完成（`tokenizer.json` 695 KB），退出码 0 |
 | 图标/版本信息：MSVC、clang、CMake 三种编译 | `res\app.rc` 都成功链接，标题栏/任务栏显示自定义图标，`ProductName = AIModelDownloader` |
-| 一键脚本 `.\test-cli.ps1` | **退出码 0，46 项 `[通过]` 全部通过**：帮助（含新选项）/ `--init`（含 `hash_skip = 1`）/ 下载 + 两个 sha256（`c0382117…`、`599bab54…`）/ 再次运行跳过 / `--list` / `--info` / 纯文件名定位 / 失败路径 / `--tree` / 自定义站点 / 第 9 组台账与改名硬链接复用 / 第 9b 组 `#sha256`、`--sha256`、`--no-hash-skip` |
-| 一键脚本 `.\test-cli.ps1 -ResumeTest` | 退出码 0：418MB 文件 `--max-time 4` 中断 → 退出码 130、`.part/.state` 保留 → 续传退出码 0、sha256 与基线一致 |
 | 一键脚本 `.\test-gui.ps1` | **退出码 0**，末尾打印每一项检查的 `OK/FAIL` 汇总：主窗口（6 个 Button、无 1505）/ 设置窗口 / 任务对话框控件齐全（含 `1204 sha256 台账跳过重复`）→ 保存设置 → 添加任务开始下载（解析期汇总行只写 `已添加 N 个任务，状态见下方列表`）→ 停止(130) → 续传 + sha256 → 检查自动保存的 `out_dir` / `recent_dirs` / `last_models` |
 | 一键脚本 `.\test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest` | **退出码 0，66 项检查全 OK**：停止保留断点 / 取消删除断点（脚本自动点“确认取消”的【是】）；已停止的行也能取消（断点当场删）；`--max-time` 停止后 `1400` 文字变 `继续` 且可用、汇总行 `已停止 1`，点一下接着下、1400 回到 `停止`、行不重建、断点还在、可反复停止-继续；左侧 6 行 = 右侧 6 个 Tab；写法带 `#sha256` 时改过名的文件走 `跳过下载，已硬链接…`（7 031 645 字节）、退出码 0、无 `.part`；解析中的写法在左侧占一行、汇总行不写“正在解析”、失败退出码 1；`检测资源` 清单 6 个 json 全勾 → `全不选` 被拦下 → `全选` 后按勾选建 6 个任务（日志 `按勾选的 6 个文件添加任务` / `按检测结果下载 6 个文件`） |
 
@@ -386,10 +393,10 @@ GUI 里点 `停止`（或填了 `停止秒` / `--max-time` 到点自动停）之
 - `--list` 只显示第一个可用站点的文件列表（各站点内容基本一致）
 - 私有/gated 仓库需要 `--token`；魔搭私有仓库暂不支持其登录态
 - 只支持 HTTPS（WinHTTP），代理默认跟随系统设置（`system_proxy = 0` 可关闭）
-- GUI 版与控制台版共用同一个下载引擎，功能一致；差别是 GUI 没有 `--list / --info`（要看仓库内容请用控制台版），
+- 只有 GUI 版；`--list / --info / --init / --help` 由同一个 exe 的无窗口模式处理（从 cmd 启动才有输出），
   日志同时写到下载目录下的 `download.log`
-- GUI 的“停止秒”对应控制台的 `--max-time`；填 0 表示不限时
-- 两个 exe 都是静态 CRT（`/MT`），不依赖 VC 运行库；GUI 版靠系统 common controls v6，Windows 10/11 自带
+- GUI 的“停止秒”对应命令行的 `--max-time`；填 0 表示不限时
+- 静态 CRT（`/MT`），不依赖 VC 运行库；靠系统 common controls v6（Windows 10/11 自带）
 - 自动保存写的是 `settings.ini`（exe 同目录，或 `--config` 指定的那个文件）；exe 放在只读目录时只会在日志里提示一次
 
 ## 许可

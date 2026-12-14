@@ -1,4 +1,4 @@
-// gui.cpp - Win32 GUI 前端（amdlg.exe）：复用控制台版的下载引擎，不依赖第三方库
+// gui.cpp - Win32 GUI 前端（amdlg.exe）：WinHTTP + Win32 公共控件，不依赖第三方库
 #include <windows.h>
 
 #include <commctrl.h>
@@ -132,6 +132,8 @@ struct Session {
   // 非空 = 用户在“添加下载任务”里先“检测资源”并勾好了要下载的文件：workerLoop 直接按这份清单
   // 建文件，不再重新解析（否则勾选就没意义了）。空的走原来的“按写法解析”流程。
   std::vector<Resolved> preset;
+  // --sha256：写法只解析出一个文件时用它当期望哈希（多文件写法请写 写法#sha256）
+  std::string shaOverride;
   std::unique_ptr<SiteRegistry> reg;
   std::unique_ptr<Engine> engine;
   std::thread worker;
@@ -229,6 +231,20 @@ struct ProbeState {
 static std::shared_ptr<ProbeState> g_probe;  // 最近一次（或正在跑的）检测
 static bool g_probeFilled = false;           // 这份结果已经填进列表了吗
 static std::wstring g_probeSpecs;            // 检测时用的写法文本：写法改过就作废旧结果
+
+// 命令行参数（GUI 与无窗口模式共用；参数优先于 settings.ini）
+struct CliOver {
+  std::string outDir, sitesCsv, includeGlob, token;
+  std::string sha256;    // --sha256：只对“只解析出一个文件”的写法生效
+  std::string logPath;   // --log：日志文件路径（默认 <下载目录>\download.log）
+  std::string repo, file;  // --repo / --file：等价于把 repo/file 当成一个写法
+  int threads = 0, chunkMB = 0, maxTimeSec = 0;
+  bool tree = false, force = false, noResume = false, noVerify = false, noHashSkip = false;
+  bool help = false, initCfg = false, listOnly = false, infoOnly = false;
+  std::string error;  // 参数本身不合法（例如 --sha256 不是 64 位十六进制）
+};
+static CliOver g_cli;
+static bool g_consoleAttached = false;
 
 // 前向声明（定义在文件后面）
 static void applyCliOverrides();
@@ -1067,6 +1083,11 @@ static void setRunningUi(bool running) {
 
 // ---------------------------------------------------------------- 下载线程
 
+// 日志文件：--log 优先，否则 <下载目录>\download.log
+static std::string logFilePath() {
+  return g_cli.logPath.empty() ? u::pathJoin(g.st.outDir, "download.log") : g_cli.logPath;
+}
+
 static http::Config makeHttp(const Settings& st) {
   http::Config hc;
   hc.verifyTls = st.verifyTls;
@@ -1128,6 +1149,16 @@ static void workerLoop(Session* s) {
         ++s->resolveFail;
         continue;
       }
+      // --sha256 只对“这个写法只解析出一个文件”有意义；多文件请写成 写法#sha256
+      if (userSha.empty() && !s->shaOverride.empty()) {
+        if (v.size() == 1) {
+          userSha = s->shaOverride;
+          lg::info("按 --sha256 比对: " + userSha.substr(0, 16) + "…");
+        } else {
+          lg::warn("--sha256 对“" + specRaw + "”不起作用：它解析出 " + std::to_string(v.size()) +
+                   " 个文件，请写成 写法#sha256");
+        }
+      }
       for (auto& r : v) {
         if (!r.ok()) {
           lg::error("无法下载 " + spec + ": " + r.error);
@@ -1187,7 +1218,7 @@ static void startSession(std::vector<std::string> specs, std::vector<Resolved> p
     g.httpReady = true;
   }
   u::makeDirs(g.st.outDir);
-  lg::setLogFile(u::pathJoin(g.st.outDir, "download.log"));
+  lg::setLogFile(logFilePath());
   rememberDir(g.st.outDir);
   if (!specs.empty()) g.st.lastModels = u::join(specs, "|");
   autoSaveSettings();
@@ -1199,6 +1230,7 @@ static void startSession(std::vector<std::string> specs, std::vector<Resolved> p
   sp->revOverride = g.revOverride;
   sp->specs = std::move(specs);
   sp->preset = std::move(preset);
+  sp->shaOverride = g_cli.sha256;
   sp->reg = std::make_unique<SiteRegistry>();
   sp->reg->configure(sp->st);
   sp->engine = std::make_unique<Engine>(sp->st, *sp->reg);
@@ -1825,7 +1857,7 @@ static void startProbe() {
   // 检测的日志也要落在 download.log 里（日志文件平时是“开始任务”时才打开的，
   // 只点检测、还没开始下载时那些行以前只进界面、不进文件）
   u::makeDirs(g.st.outDir);
-  lg::setLogFile(u::pathJoin(g.st.outDir, "download.log"));
+  lg::setLogFile(logFilePath());
   auto ps = std::make_shared<ProbeState>();
   g_probe = ps;
   g_probeFilled = false;
@@ -2496,14 +2528,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(h, msg, wp, lp);
 }
 
-// ---------------------------------------------------------------- 命令行
-
-struct CliOver {
-  std::string outDir, sitesCsv, includeGlob, token;
-  int threads = 0, chunkMB = 0, maxTimeSec = 0;
-  bool tree = false, force = false, noResume = false, noVerify = false;
-};
-static CliOver g_cli;
+// ---------------------------------------------------------------- 命令行 / 无窗口模式
 
 // 命令行参数优先于 settings.ini
 static void applyCliOverrides() {
@@ -2518,6 +2543,202 @@ static void applyCliOverrides() {
   if (g_cli.force) g.st.force = true;
   if (g_cli.noResume) g.st.resume = false;
   if (g_cli.noVerify) g.st.verifySha256 = false;
+  if (g_cli.noHashSkip) g.st.hashSkip = false;
+}
+
+// amdlg.exe 是 /SUBSYSTEM:WINDOWS：从 cmd 启动时本来没有控制台，
+// --help / --init / --list / --info 要打印就先挂到父进程的控制台上（双击启动时挂不上，静默）。
+// 已经被重定向（> file）时标准句柄是有效的，这时不要 freopen("CONOUT$")，否则会把重定向顶掉。
+static void ensureConsole() {
+  if (g_consoleAttached) return;
+  if (GetConsoleCP() == 0) AttachConsole(ATTACH_PARENT_PROCESS);
+  FILE* f = nullptr;
+  HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (!ho || ho == INVALID_HANDLE_VALUE) {
+    freopen_s(&f, "CONOUT$", "w", stdout);
+    freopen_s(&f, "CONOUT$", "w", stderr);
+  }
+  HANDLE hi = GetStdHandle(STD_INPUT_HANDLE);
+  if (!hi || hi == INVALID_HANDLE_VALUE) freopen_s(&f, "CONIN$", "r", stdin);
+  u::enableUtf8Console();
+  g_consoleAttached = true;
+}
+
+static void usage() {
+  printf(
+      "AI 模型多站点分块下载器（图形界面版 amdlg.exe）\n"
+      "用法: amdlg.exe [选项] [模型文件...]\n\n"
+      "不带 --init/--list/--info 时打开图形界面；给了模型就预填到“添加下载任务”对话框。\n\n"
+      "模型文件写法:\n"
+      "  org/仓库/路径/文件.ext         例: Qwen/Qwen2.5-0.5B-Instruct/model.safetensors\n"
+      "  org/仓库                       下载整个仓库的模型文件(可用 --include 过滤)\n"
+      "  org/仓库/*.safetensors         通配符\n"
+      "  https://...                    任意直接 URL\n"
+      "  文件名.ext                     按文件名搜索（含常见重打包仓库规则）\n"
+      "  仓库名@修订版/文件             例: org/repo@main/config.json\n"
+      "  任意写法#sha256                例: org/repo/model.gguf#c038...（64 位十六进制）\n\n"
+      "选项:\n"
+      "  -o, --out DIR        下载目录 (默认 <exe 所在目录>\\downloads 或 settings.ini 的 out_dir)\n"
+      "  -t, --threads N      并发线程数 (默认 8)\n"
+      "  -c, --chunk-mb N     分块大小 MB (默认 64)\n"
+      "  -s, --sites A,B      站点列表 (默认 hf,hf-mirror,modelscope)\n"
+      "  -i, --include GLOBS  目录/通配符下载时的文件过滤，逗号分隔\n"
+      "  -r, --repo REPO      指定仓库 (配合 --file)\n"
+      "  -f, --file PATH      指定仓库内文件路径\n"
+      "      --rev REV        指定修订版 (main/master/commit)\n"
+      "      --token T        HF token，或环境变量 HF_TOKEN\n"
+      "      --tree           按 仓库/路径 建立子目录\n"
+      "      --force          覆盖已存在文件\n"
+      "      --no-resume      不使用断点续传\n"
+      "      --no-verify      不校验站点提供的 sha256\n"
+      "      --sha256 H       指定要比对/校验的 sha256(64 位十六进制)，本地已有同样内容就不再下载\n"
+      "                       （只对只解析出一个文件的写法有效；多文件请写成 写法#sha256）\n"
+      "      --no-hash-skip   关掉本地 sha256 台账比对（默认开启；--force 会强制重下）\n"
+      "      --max-time N     N 秒后自动停止(分块进度保存，可续传)\n"
+      "      --log PATH       日志文件 (默认 <下载目录>\\download.log)\n"
+      "      --autostart      启动后直接开始下载命令行给的模型\n"
+      "      --exit-done      下载结束后自动退出（配合 --autostart，自动化用）\n"
+      "      --list           只列出仓库文件，不下载（不开窗口）\n"
+      "      --info           只探测文件与各站点情况（不开窗口）\n"
+      "      --init           写出 settings.ini（当前设置，可被命令行选项覆盖）\n"
+      "      --config PATH    使用指定配置文件\n"
+      "  -h, --help           显示帮助\n\n"
+      "示例:\n"
+      "  amdlg.exe Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json -o E:\\models -t 12 -c 8\n"
+      "  amdlg.exe --list Qwen/Qwen2.5-0.5B-Instruct\n"
+      "  amdlg.exe --init -o E:\\models -t 12\n");
+}
+
+static std::string repoFromSpec(const std::string& spec) {
+  std::string s = u::trim(spec);
+  while (!s.empty() && (s.front() == '/' || s.back() == '/')) {
+    if (s.front() == '/') s.erase(s.begin());
+    if (!s.empty() && s.back() == '/') s.pop_back();
+  }
+  auto seg = u::split(s, '/', true);
+  if (seg.size() < 2) return s;
+  return seg[0] + "/" + seg[1];
+}
+
+// --init / --list / --info：不开窗口，写完/打印完就退出
+static int runHeadless() {
+  std::string path = g.configPath;
+  if (path.empty()) {
+    std::string d = Config::defaultPath();
+    if (u::fileExists(d))
+      path = d;
+    else if (u::fileExists("settings.ini"))
+      path = "settings.ini";
+  }
+  Config cfg;
+  cfg.s = g.st;
+  if (!path.empty()) {
+    if (cfg.load(path)) {
+      g.st = cfg.s;
+      g.configPath = path;
+      for (auto& e : cfg.errors) printf("配置提示: %s\n", e.c_str());
+    } else if (!g_cli.initCfg) {
+      printf("未能读取配置文件: %s\n", path.c_str());
+    }
+  }
+  if (g.st.token.empty()) {
+    wchar_t buf[4096];
+    DWORD n = GetEnvironmentVariableW(L"HF_TOKEN", buf, (DWORD)(sizeof(buf) / sizeof(wchar_t)));
+    if (n > 0 && n < (DWORD)(sizeof(buf) / sizeof(wchar_t))) g.st.token = A(std::wstring(buf, n));
+  }
+  applyCliOverrides();
+  if (g.st.outDir.empty()) g.st.outDir = defaultDownloadDir();
+  if (!u::pathIsAbsolute(g.st.outDir)) g.st.outDir = u::makeAbsolute(g.st.outDir);
+  if (g.st.threads < 1) g.st.threads = 1;
+  if (g.st.threads > 64) g.st.threads = 64;
+  if (g.st.chunkMB < 1) g.st.chunkMB = 1;
+  if (g.st.maxTimeSec < 0) g.st.maxTimeSec = 0;
+
+  if (g_cli.initCfg) {
+    std::string p = g.configPath.empty() ? "settings.ini" : g.configPath;
+    cfg.s = g.st;
+    cfg.path = p;
+    if (cfg.saveTo(p))
+      printf("已写出配置文件: %s\n", p.c_str());
+    else
+      printf("写出配置失败: %s\n", p.c_str());
+    return 0;
+  }
+
+  // --list / --info 要联网
+  if (!http::init(makeHttp(g.st))) {
+    printf("初始化 HTTP 失败 (WinHTTP)\n");
+    return 1;
+  }
+  SiteRegistry reg;
+  reg.configure(g.st);
+  Resolver rs(reg, g.st);
+  rs.revOverride = g.revOverride;
+  printf("站点:");
+  for (auto* s : reg.active()) printf(" %s", s->label.c_str());
+  printf("\n");
+
+  int failures = 0;
+  for (auto& specRaw : g.specs) {
+    std::string userSha, spec = Engine::stripHashSpec(specRaw, &userSha);
+    if (g_cli.listOnly) {
+      std::string repo = repoFromSpec(spec);
+      printf("\n仓库 %s 的文件:\n", repo.c_str());
+      bool any = false;
+      std::vector<std::string> globs = u::splitComma(g_cli.includeGlob.empty() ? g.st.includeGlob : g_cli.includeGlob);
+      for (auto* s : reg.active()) {
+        if (s->treeTpl.empty()) continue;
+        std::string err;
+        auto files = listSiteFiles(*s, repo, g.revOverride, g.st.token, nullptr, &err);
+        if (files.empty()) {
+          printf("  %s: %s\n", s->label.c_str(), err.empty() ? "无结果" : err.c_str());
+          continue;
+        }
+        any = true;
+        printf("  %s: %zu 个文件\n", s->label.c_str(), files.size());
+        for (auto& f : files) {
+          bool keep = globs.empty();
+          for (auto& g2 : globs)
+            if (u::wildcardMatch(g2, f.path)) keep = true;
+          if (!keep) continue;
+          printf("    %-52s %10s  %s\n", f.path.c_str(), u::fmtBytes((double)f.size).c_str(),
+                 f.sha256.empty() ? "" : f.sha256.substr(0, 16).c_str());
+        }
+        break;
+      }
+      if (!any) ++failures;
+      continue;
+    }
+
+    std::vector<std::string> notes;
+    auto resolved = rs.resolve(spec, nullptr, &notes);
+    for (auto& n : notes) printf("  · %s\n", n.c_str());
+    if (resolved.empty()) {
+      printf("未解析到文件: %s\n", spec.c_str());
+      ++failures;
+      continue;
+    }
+    if (userSha.empty() && !g_cli.sha256.empty()) {
+      if (resolved.size() == 1)
+        userSha = g_cli.sha256;
+      else
+        printf("  · --sha256 对“%s”不起作用：它解析出 %zu 个文件，请写成 写法#sha256\n", specRaw.c_str(),
+               resolved.size());
+    }
+    for (auto& r : resolved) {
+      if (!userSha.empty() && !r.sha256.empty() && u::lower(r.sha256) != u::lower(userSha))
+        printf("  · 注意：站点给的 sha256 与你写的不同，按你写的校验\n");
+      if (!userSha.empty()) r.sha256 = userSha;
+      printf("\n%s (%s)\n", r.path.c_str(), u::fmtBytes((double)r.size).c_str());
+      if (!r.error.empty()) printf("  错误: %s\n", r.error.c_str());
+      if (!r.sha256.empty()) printf("  sha256: %s\n", r.sha256.c_str());
+      for (auto& s : r.sources)
+        printf("  [%s] %s %s\n", s.siteId.c_str(), s.ranges ? "支持分块" : "不支持分块",
+               u::fmtBytes((double)s.size).c_str());
+    }
+  }
+  http::shutdown();
+  return failures ? 1 : 0;
 }
 
 static void parseCmdLine(const std::vector<std::string>& args) {
@@ -2526,7 +2747,9 @@ static void parseCmdLine(const std::vector<std::string>& args) {
     auto nxt = [&](std::string* out) {
       if (i + 1 < args.size()) *out = args[++i];
     };
-    if (a == "-o" || a == "--out") {
+    if (a == "-h" || a == "--help") {
+      g_cli.help = true;
+    } else if (a == "-o" || a == "--out") {
       nxt(&g_cli.outDir);
     } else if (a == "-t" || a == "--threads") {
       std::string v;
@@ -2540,12 +2763,25 @@ static void parseCmdLine(const std::vector<std::string>& args) {
       nxt(&g_cli.sitesCsv);
     } else if (a == "-i" || a == "--include") {
       nxt(&g_cli.includeGlob);
+    } else if (a == "-r" || a == "--repo") {
+      nxt(&g_cli.repo);
+    } else if (a == "-f" || a == "--file") {
+      nxt(&g_cli.file);
     } else if (a == "--token") {
       nxt(&g_cli.token);
     } else if (a == "--rev") {
       nxt(&g.revOverride);
     } else if (a == "--config") {
       nxt(&g.configPath);
+    } else if (a == "--log") {
+      nxt(&g_cli.logPath);
+    } else if (a == "--sha256") {
+      std::string v, chk;
+      nxt(&v);
+      if (Engine::stripHashSpec("x#" + v, &chk).size() != 1 || chk.empty())
+        g_cli.error = "--sha256 需要 64 位十六进制哈希（收到: " + v + "）";
+      else
+        g_cli.sha256 = u::lower(chk);
     } else if (a == "--tree") {
       g_cli.tree = true;
     } else if (a == "--force") {
@@ -2554,20 +2790,32 @@ static void parseCmdLine(const std::vector<std::string>& args) {
       g_cli.noResume = true;
     } else if (a == "--no-verify") {
       g_cli.noVerify = true;
+    } else if (a == "--no-hash-skip") {
+      g_cli.noHashSkip = true;
     } else if (a == "--max-time") {
       std::string v;
       nxt(&v);
       if (!v.empty()) g_cli.maxTimeSec = atoi(v.c_str());
+    } else if (a == "--init") {
+      g_cli.initCfg = true;
+    } else if (a == "--list") {
+      g_cli.listOnly = true;
+    } else if (a == "--info") {
+      g_cli.infoOnly = true;
     } else if (a == "--autostart") {
       g.autostart = true;
     } else if (a == "--exit-done" || a == "--exit-when-done") {
       g.exitWhenDone = true;
     } else if (!a.empty() && a[0] == '-' && a.size() > 1) {
-      // GUI 版忽略未知选项
+      // 未知选项：忽略（GUI 里也没什么可提示的）
     } else {
       g.specs.push_back(a);
     }
   }
+  if (!g_cli.file.empty())
+    g.specs.push_back(g_cli.repo.empty() ? g_cli.file : g_cli.repo + "/" + g_cli.file);
+  else if (!g_cli.repo.empty())
+    g.specs.push_back(g_cli.repo);
 }
 
 int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
@@ -2591,6 +2839,20 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
     LocalFree(av);
   }
   parseCmdLine(args);
+
+  if (!g_cli.error.empty()) {
+    ensureConsole();
+    fprintf(stderr, "%s\n", g_cli.error.c_str());
+    return 2;
+  }
+  if (g_cli.help || g_cli.initCfg || g_cli.listOnly || g_cli.infoOnly) {
+    ensureConsole();
+    if (g_cli.help) {
+      usage();
+      return 0;
+    }
+    return runHeadless();  // --init / --list / --info：不开窗口
+  }
 
   HMODULE mod = GetModuleHandleW(nullptr);
   HICON hBig = (HICON)LoadImageW(mod, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, GetSystemMetrics(SM_CXICON),

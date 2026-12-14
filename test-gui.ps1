@@ -167,6 +167,12 @@ $PBM_GETPOS = 0x0400
 
 function Get-SettingsHwnd { return [W]::FindWindowW('AmdlSettingsWindowClass', '设置') }
 function Get-TaskHwnd { return [W]::FindWindowW('AmdlAddTaskWindowClass', '添加下载任务') }
+# 生成测试用的 settings.ini：amdlg.exe --init 写完就直接退出（不开窗口），必须 -Wait 等它落盘
+function New-TestIni([string]$ini, [string]$outDir, [int]$chunk, [int]$threads, [string]$sites) {
+  $a = @('--init', '--config', $ini, '-o', $outDir, '-c', "$chunk", '-t', "$threads", '-s', $sites)
+  $p = Start-Process -FilePath $Exe -ArgumentList $a -PassThru -Wait
+  if ($p.ExitCode -ne 0 -or -not (Test-Path $ini)) { Write-Host "!! --init 失败 (exit $($p.ExitCode)): $ini" }
+}
 function Open-Settings([IntPtr]$main) {
   [W]::Click($main, $idmSettings)
   Start-Sleep -Milliseconds 600
@@ -389,8 +395,7 @@ if ($PerFileTest) {
   $pf = Join-Path $Tmp 'perfile'
   New-Item -ItemType Directory -Force -Path $pf | Out-Null
   $pfCfg = Join-Path $pf 'pf.ini'
-  $cliExe = Join-Path (Split-Path $Exe) 'amdl.exe'  # --init 是控制台版选项，别用 amdlg.exe 启动残留窗口
-  if (Test-Path $cliExe) { & $cliExe --init --config $pfCfg -o $pf -c 4 -t 8 -s hf,hf-mirror,modelscope | Out-Null }
+  New-TestIni $pfCfg $pf 4 8 'hf,hf-mirror,modelscope'
   $fileName = ($spec -split '/')[-1]
 
   function Wait-LogThenClick([System.Diagnostics.Process]$proc, [string]$outDir, [int]$btnId, [string]$confirmTitle = '') {
@@ -439,8 +444,7 @@ if ($ResumeTest) {
   Remove-Item $rz -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $rz | Out-Null
   $rzCfg = Join-Path $rz 'rz.ini'
-  $cliExe3 = Join-Path (Split-Path $Exe) 'amdl.exe'
-  if (Test-Path $cliExe3) { & $cliExe3 --init --config $rzCfg -o $rz -c 4 -t 6 -s hf,hf-mirror | Out-Null }
+  New-TestIni $rzCfg $rz 4 6 'hf,hf-mirror'
   # 不带动作参数：--max-time 到点引擎自己停，窗口留在界面上，这时才能点“继续”
   $p6 = Start-Process -FilePath $Exe -ArgumentList @($Spec, '--config', $rzCfg, '--autostart', '--max-time', '6') -PassThru
   function Get-Ids6([System.Diagnostics.Process]$pr) {
@@ -530,8 +534,7 @@ if ($StopCancelTest) {
   Remove-Item $sc -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $sc | Out-Null
   $scCfg = Join-Path $sc 'sc.ini'
-  $cliExe5 = Join-Path (Split-Path $Exe) 'amdl.exe'
-  if (Test-Path $cliExe5) { & $cliExe5 --init --config $scCfg -o $sc -c 4 -t 6 -s hf,hf-mirror | Out-Null }
+  New-TestIni $scCfg $sc 4 6 'hf,hf-mirror'
   $scFile = ($Spec -split '/')[-1]
   # --max-time 到点引擎自己停（效果等同用户点“停止”），窗口留在界面上，这时才能对“已停止”的行点“取消”
   $p7 = Start-Process -FilePath $Exe -ArgumentList @($Spec, '--config', $scCfg, '--autostart', '--max-time', '5') -PassThru
@@ -614,8 +617,7 @@ if ($MultiTabTest) {
   $mt = Join-Path $Tmp 'multitab'
   New-Item -ItemType Directory -Force -Path $mt | Out-Null
   $mtCfg = Join-Path $mt 'mt.ini'
-  $cliExe2 = Join-Path (Split-Path $Exe) 'amdl.exe'
-  if (Test-Path $cliExe2) { & $cliExe2 --init --config $mtCfg -o $mt -c 4 -t 8 -s hf,hf-mirror,modelscope | Out-Null }
+  New-TestIni $mtCfg $mt 4 8 'hf,hf-mirror,modelscope'
   $multiSpec = 'Qwen/Qwen2.5-0.5B-Instruct/*.json'
   $p5 = Start-Process -FilePath $Exe -ArgumentList @($multiSpec, '--config', $mtCfg, '--autostart', '--exit-done') -PassThru
   $deadline2 = (Get-Date).AddSeconds(90)
@@ -646,8 +648,7 @@ if ($ProbeTest) {
   Remove-Item $pb -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $pb | Out-Null
   $pbCfg = Join-Path $pb 'pb.ini'
-  $cliExe5 = Join-Path (Split-Path $Exe) 'amdl.exe'
-  if (Test-Path $cliExe5) { & $cliExe5 --init --config $pbCfg -o $pb -c 4 -t 6 -s hf,hf-mirror | Out-Null }
+  New-TestIni $pbCfg $pb 4 6 'hf,hf-mirror'
   $spec8 = 'Xenova/bert-base-uncased/*.json'
   # 跨进程给 EDIT 写/读文本都不行（SetWindowTextW 到了别的进程的控件上不生效，
   # GetWindowTextW 也读不回来），所以用命令行把写法交给应用自己预填（进程内 SetWindowText）
@@ -737,8 +738,7 @@ if ($HashSkipTest) {
   Remove-Item $hs -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $hs | Out-Null
   $hsCfg = Join-Path $hs 'hs.ini'
-  $cliExe4 = Join-Path (Split-Path $Exe) 'amdl.exe'
-  if (Test-Path $cliExe4) { & $cliExe4 --init --config $hsCfg -o $hs -c 4 -t 6 -s hf,hf-mirror | Out-Null }
+  New-TestIni $hsCfg $hs 4 6 'hf,hf-mirror'
   $tok = 'Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json'
   $p7 = Start-Process -FilePath $Exe -ArgumentList @($tok, '--config', $hsCfg, '--autostart', '--exit-done') -PassThru
   if (-not $p7.WaitForExit(180000)) { Stop-Process -Id $p7.Id -Force }
@@ -769,8 +769,7 @@ if ($ResolveRowTest) {
   Remove-Item $rs -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path $rs | Out-Null
   $rsCfg = Join-Path $rs 'rs.ini'
-  $cliExe5 = Join-Path (Split-Path $Exe) 'amdl.exe'
-  if (Test-Path $cliExe5) { & $cliExe5 --init --config $rsCfg -o $rs -c 2 -t 4 -s hf,hf-mirror | Out-Null }
+  New-TestIni $rsCfg $rs 2 4 'hf,hf-mirror'
   # 故意用不存在的仓库：解析要跑几秒（够采样），最后没有文件可下，退出码应为 1
   $badSpec = 'opencode-no-such-org-9x7q/no-such-repo-9x7q/config.json'
   $p9 = Start-Process -FilePath $Exe -ArgumentList @($badSpec, '--config', $rsCfg, '--autostart', '--exit-done') -PassThru

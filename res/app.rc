@@ -1,4 +1,4 @@
-// app.rc - 图标与版本信息（amdl.exe / amdlg.exe 共用）
+// app.rc - 图标与版本信息
 // 生成图标: powershell -File tools\make-icon.ps1   （会重写 res\app.ico）
 // 编译: rc.exe /fo app.res res\app.rc   （build.ps1 与 CMake 都会自动处理）
 // 注意：本文件保持纯 ASCII，避免 rc.exe 的代码页问题。

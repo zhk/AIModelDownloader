@@ -1,17 +1,13 @@
 ﻿<#
-  build.ps1 - 编译 AI 模型多站点分块下载器（控制台版 amdl.exe + 图形界面版 amdlg.exe）
+  build.ps1 - 编译 AI 模型多站点分块下载器（图形界面版 amdlg.exe）
   需要: Visual Studio (cl.exe) 或 LLVM clang++ + Windows SDK
-  用法: .\build.ps1            编译两个版本 (静态 CRT, 单文件 exe)
-        .\build.ps1 -Gui       只编译图形界面版
-        .\build.ps1 -ConsoleOnly 只编译控制台版
+  用法: .\build.ps1            编译 (静态 CRT, 单文件 exe)
         .\build.ps1 -Clang     使用 clang++
         .\build.ps1 -Debug     调试编译
 #>
 param(
   [switch]$Debug,
   [switch]$Clang,
-  [switch]$Gui,
-  [switch]$ConsoleOnly,
   [string]$OutDir = ''
 )
 
@@ -28,12 +24,9 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDi
 function SrcPath([string]$name) { return '"' + (Join-Path $srcDir $name) + '"' }
 
 $core = @('config.cpp', 'download.cpp', 'http.cpp', 'json.cpp', 'log.cpp', 'sites.cpp', 'util.cpp')
-$consoleSrc = $core + @('ui.cpp', 'main.cpp')
 $guiSrc = $core + @('gui.cpp')
 
-$targets = @()
-if (-not $Gui) { $targets += [pscustomobject]@{ Name = 'amdl.exe'; Sources = $consoleSrc; Gui = $false } }
-if (-not $ConsoleOnly) { $targets += [pscustomobject]@{ Name = 'amdlg.exe'; Sources = $guiSrc; Gui = $true } }
+$targets = @([pscustomobject]@{ Name = 'amdlg.exe'; Sources = $guiSrc })
 
 # 定位 vcvars64.bat（提供 Windows SDK 头文件与库路径）
 $vcvars = $null
@@ -122,7 +115,7 @@ function Build-Msvc($t) {
   $out = Join-Path $OutDir $t.Name
   $flags = if ($Debug) { '/nologo /std:c++20 /EHsc /utf-8 /Od /Zi /MT /W3 /DDEBUG' } else { '/nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W3 /DNDEBUG' }
   $srcs = ($t.Sources | ForEach-Object { SrcPath $_ }) -join ' '
-  $sub = if ($t.Gui) { '/link /SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup ' } else { '/link /SUBSYSTEM:CONSOLE ' }
+  $sub = '/link /SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup '
   $cmd = "cl $flags $definesMsvc /Fe:`"$out`" $srcs $resArg$sub$libsMsvc"
   return Invoke-Cmd $cmd
 }
@@ -131,8 +124,7 @@ function Build-Clang($t) {
   $out = Join-Path $OutDir $t.Name
   $flags = if ($Debug) { '-std=c++20 -O0 -g -Wall' } else { '-std=c++20 -O2 -DNDEBUG' }
   $srcs = ($t.Sources | ForEach-Object { SrcPath $_ }) -join ' '
-  $sub = ''
-  if ($t.Gui) { $sub = ' -Xlinker /SUBSYSTEM:WINDOWS,6.00 -Xlinker /ENTRY:wWinMainCRTStartup' }
+  $sub = ' -Xlinker /SUBSYSTEM:WINDOWS,6.00 -Xlinker /ENTRY:wWinMainCRTStartup'
   $cmd = "$clangExe $flags $definesClang -o `"$out`" $srcs $resArgPlain $libsClang$sub"
   return Invoke-Cmd $cmd
 }
