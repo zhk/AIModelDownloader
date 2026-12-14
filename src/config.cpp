@@ -151,7 +151,7 @@ static std::string serialize(const Settings& st) {
   str("out_dir", st.outDir);
   t += "\n# 并发线程数（同时也是同时进行下载的分块数）\n";
   num("threads", st.threads);
-  t += "# 每个分块大小（MB）。太小会增加请求数，太大不利于多站点均分\n";
+  t += "# 每个分块大小（MB，默认 512）。文件较小时会自动按线程数细分，不必为了多连接调小\n";
   num("chunk_mb", st.chunkMB);
   t += "\n# 启用的站点，逗号分隔：hf,hf-mirror,modelscope（可自行叠加）\n";
   str("sites", st.sitesCsv);

@@ -99,6 +99,9 @@ enum {
   IDC_TASK_LIST,    // 1508 解析出来的资源列表（带勾选框）
   IDC_TASK_ALL,     // 1509 全选
   IDC_TASK_NONE,    // 1510 全不选
+  // 右键菜单命令号（已“取消”的行）：重新开始 / 清除（不再是控件，编号仍然追加在末尾）
+  IDC_RESTART_FILE,  // 1511 重新开始：清空断点、按原解析结果从零重下
+  IDC_CLEAR_FILE,    // 1512 清除：只把这一行从任务列表里移掉
 };
 
 enum {
@@ -1444,6 +1447,58 @@ static void resumeSelectedFile() {
   refreshProgress();
 }
 
+// 右键菜单：重新开始。用于已经“取消”（断点已删）或失败/停止的行 —— 清空断点按原解析结果从零重下
+static void restartSelectedFile() {
+  int idx = g.selFile;
+  if (idx < 0 || (size_t)idx >= totalFileCount()) return;
+  size_t local = 0;
+  Session* s = locateFile((size_t)idx, &local);
+  if (!s || !s->engine) return;
+  SnapFile sf = s->engine->snapshot(local, 0);
+  std::vector<std::string> notes;
+  if (!s->engine->restartFile(local, &notes)) {
+    for (auto& n : notes) lg::warn(n);
+    lg::warn("这个文件现在不能重新开始：要么正在下载 / 已完成，要么分块还没退出（稍等一两秒再试）");
+    return;
+  }
+  for (auto& n : notes) lg::info(n);
+  g.resumeRetrySel = -1;
+  g.resumeRetryUsed = 0;
+  if (s->running) {
+    // 会话还在跑（同会话别的文件在下）：分块已经塞回当前队列
+    lg::info("重新开始: " + sf.name + "（已塞回下载队列）");
+  } else {
+    // 会话已经结束：断点重新排好，再把 run() 跑一遍，列表里的行不变
+    s->cancel.store(false);
+    s->done = false;
+    s->running = true;
+    setRunningUi(true);
+    s->worker = std::thread(resumeWorkerLoop, s);
+    lg::info("重新开始: " + sf.name);
+  }
+  refreshProgress();
+}
+
+// 右键菜单：清除。只把这一行从任务列表里移掉（断点早在“取消”时删了），不动已下好的文件
+static void clearSelectedFile() {
+  int idx = g.selFile;
+  if (idx < 0 || (size_t)idx >= totalFileCount()) return;
+  size_t local = 0;
+  Session* s = locateFile((size_t)idx, &local);
+  if (!s || !s->engine) return;
+  SnapFile sf = s->engine->snapshot(local, 0);
+  if (!s->engine->removeFile(local)) {
+    lg::warn("这一行现在不能清除：只有已经“取消”（断点已删）的文件才能清除");
+    return;
+  }
+  if (g.resumePendSess == s->id && (g.resumePendAll || g.resumePendLocal == local)) clearResumePending();
+  g.resumeRetrySel = -1;  // 后面的文件序号整体前移了，别让重试定时器再找错行
+  g.resumeRetryUsed = 0;
+  g.selFile = -1;
+  lg::info("已从列表清除: " + sf.name);
+  refreshProgress();
+}
+
 // 右键文件行：停止 / 继续 / 取消（每个文件单独控制）。传进来的是列表行号，可能是“正在解析”的占位行
 static void showFileMenu(int row) {
   int idx = fileAtRow(row);
@@ -1464,6 +1519,11 @@ static void showFileMenu(int row) {
               L"继续下载（从断点接着传）");
   AppendMenuW(pm, MF_STRING | (canCancel ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CANCEL_FILE,
               L"取消下载（删除断点）");
+  // 已经“取消”（断点已删）的行：可以就地重新开始，或者只把这一行从列表里清掉
+  AppendMenuW(pm, MF_STRING | (discarded ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_RESTART_FILE,
+              L"重新开始（清空断点重下）");
+  AppendMenuW(pm, MF_STRING | (discarded ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CLEAR_FILE,
+              L"清除（从列表移除）");
   AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(pm, MF_STRING, (UINT_PTR)IDM_OPEN_OUT, L"在资源管理器中定位");
   POINT pt{};
@@ -1476,6 +1536,10 @@ static void showFileMenu(int row) {
     resumeSelectedFile();
   else if (cmd == IDC_CANCEL_FILE)
     stopSelectedFile(true);
+  else if (cmd == IDC_RESTART_FILE)
+    restartSelectedFile();
+  else if (cmd == IDC_CLEAR_FILE)
+    clearSelectedFile();
   else if (cmd == IDM_OPEN_OUT)
     openOutDir(sf.outPath);
 }
@@ -2435,6 +2499,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_CANCEL_FILE:
           stopSelectedFile(true);
           break;
+        // 右键菜单里的两项：也走 WM_COMMAND，脚本/键盘触发才能生效
+        case IDC_RESTART_FILE:
+          restartSelectedFile();
+          break;
+        case IDC_CLEAR_FILE:
+          clearSelectedFile();
+          break;
         case IDC_BROWSE:
         case IDM_OPEN_DIR:
           browseFolder();
@@ -2580,7 +2651,7 @@ static void usage() {
       "选项:\n"
       "  -o, --out DIR        下载目录 (默认 <exe 所在目录>\\downloads 或 settings.ini 的 out_dir)\n"
       "  -t, --threads N      并发线程数 (默认 8)\n"
-      "  -c, --chunk-mb N     分块大小 MB (默认 64)\n"
+      "  -c, --chunk-mb N     分块大小 MB (默认 512；小文件会自动按线程数细分)\n"
       "  -s, --sites A,B      站点列表 (默认 hf,hf-mirror,modelscope)\n"
       "  -i, --include GLOBS  目录/通配符下载时的文件过滤，逗号分隔\n"
       "  -r, --repo REPO      指定仓库 (配合 --file)\n"

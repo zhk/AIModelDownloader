@@ -135,6 +135,11 @@ class Engine {
   int requeueStoppedFiles();
   // 只继续某一个文件（右键菜单用）
   bool requeueStoppedFile(size_t idx);
+  // 右键菜单“重新开始”：把已“取消（断点已删）”/ 失败 / 停止的文件清空断点、按原解析结果
+  // 重新分块，从零再下一遍。会话还在收任务就立即塞回队列；已结束则由调用方再跑一次 run()。
+  bool restartFile(size_t idx, std::vector<std::string>* notes);
+  // 右键菜单“清除”：把已“取消（断点已删）”的文件从任务列表里删掉（不动磁盘上的文件）
+  bool removeFile(size_t idx);
   // 该引擎当前没有 run() 在跑（可以继续排队）
   bool idle() const { return running_.load() == 0; }
   // 队列还在正常收任务：run() 在跑、而且监视循环还没收摊（stopWorkers_ 置位后

@@ -7,6 +7,7 @@
 #       -ResumeTest   停止后选中那一行，[停止]按钮(1400)会变成[继续]，点一下接着传（不用重新添加任务）
 #       -HashSkipTest 写法带 #sha256：GUI 也认，本地已有（改过名也一样）就不再下载
 #       -StopCancelTest 已经停止（--max-time 到点）的文件也能“取消”：断点当场删掉、按钮变灰
+#       -RestartCancelTest 已取消的行可以右键“重新开始 / 清除”（WM_COMMAND 1511 / 1512 同一分支）
 #       -ProbeTest    添加下载任务里点“检测资源”先看清单，勾选后只下勾上的文件（全不选会被拦下）
 # 解析中的任务会在左侧模型列表里占一行（正在解析…），整体信息那一行不再显示解析状态
 param(
@@ -20,6 +21,7 @@ param(
   [switch]$InspectOnly,
   [switch]$PerFileTest,
   [switch]$StopCancelTest,
+  [switch]$RestartCancelTest,
   [switch]$ProbeTest,
   [switch]$MultiTabTest,
   [switch]$ResumeTest,
@@ -156,7 +158,8 @@ $idMap = @{ 1001 = '模型输入框(已停用)'; 1002 = '下载目录'; 1003 = '
   1300 = '站点勾选'; 1400 = '停止/继续（按选中行切换）'; 1401 = '取消'; 1402 = '文件详情Tab';
   1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消';
   1500 = '添加下载任务'; 1501 = '任务对话框提示'; 1502 = '任务模型输入'; 1503 = '任务-确定并下载'; 1504 = '任务-取消';
-  1506 = '任务-检测资源'; 1507 = '任务-检测状态'; 1508 = '任务-资源列表(带勾选)'; 1509 = '任务-全选'; 1510 = '任务-全不选' }
+  1506 = '任务-检测资源'; 1507 = '任务-检测状态'; 1508 = '任务-资源列表(带勾选)'; 1509 = '任务-全选'; 1510 = '任务-全不选';
+  1511 = '右键-重新开始(已取消的行)'; 1512 = '右键-清除(已取消的行)' }
 # 1470 已停用（左侧列表“进度”列改成自绘：上百分比 + 下彩色条，没有控件可枚举）
 # 1505 已停用（不再单独放“继续”按钮，1400 会按选中行切成“继续”），编号保留，只作右键菜单命令号
 # 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
@@ -611,6 +614,94 @@ if ($StopCancelTest) {
   Check ($p7.ExitCode -eq 130) '已停止后取消：退出码 130'
   Check (-not (Test-Path "$sc\$scFile.part") -and -not (Test-Path "$sc\$scFile.state")) '已停止后取消：关窗之后断点也没有（saveStateAll 不会把 .state 写回来）'
   Get-Content "$sc\download.log" -Encoding UTF8 | Select-Object -Last 12 | ForEach-Object { "    $_" }
+}
+if ($RestartCancelTest) {
+  Write-Host '=== 8c) 已取消的行：右键菜单可以“重新开始 / 清除” ==='
+  $cv = Join-Path $Tmp 'cancelrestart'
+  Remove-Item $cv -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path $cv | Out-Null
+  $cvCfg = Join-Path $cv 'cv.ini'
+  New-TestIni $cvCfg $cv 4 6 'hf,hf-mirror'
+  $cvFile = ($Spec -split '/')[-1]
+  # --max-time 让引擎自己停下来（等同用户点“停止”），然后点“取消”把断点删掉，这一行才变成“已取消”
+  $p9 = Start-Process -FilePath $Exe -ArgumentList @($Spec, '--config', $cvCfg, '--autostart', '--max-time', '5') -PassThru
+  $hwnd9 = Wait-MainHwnd $p9
+  if ($hwnd9 -eq [IntPtr]::Zero) {
+    Write-Host '!! 主窗口没起来，跳过“取消后重新开始/清除”用例'
+    Check $false '重新开始/清除：主窗口能打开'
+  } else {
+    function Get-Ids9 { $m = @{}; foreach ($k in (Get-Kids $hwnd9)) { if ($k.Id -gt 0) { $m[$k.Id] = $k.H } }; return $m }
+    $end9 = (Get-Date).AddSeconds(60)
+    $stopped9 = $false
+    while ((Get-Date) -lt $end9 -and -not $p9.HasExited) {
+      Start-Sleep -Milliseconds 700
+      $m9 = Get-Ids9
+      if ($m9.ContainsKey(1400) -and [W]::IsWindowEnabled($m9[1400]) -and [W]::Txt($m9[1400]) -eq '继续') { $stopped9 = $true; break }
+    }
+    Check $stopped9 '重新开始/清除：先让文件停下来（1400=[继续]）'
+    [W]::Click($hwnd9, 1401)
+    Answer-Confirm '确认取消'
+    $gone9 = $false
+    $end10 = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $end10 -and -not $p9.HasExited) {
+      Start-Sleep -Milliseconds 400
+      if (-not (Test-Path "$cv\$cvFile.part") -and -not (Test-Path "$cv\$cvFile.state")) { $gone9 = $true; break }
+    }
+    Check $gone9 '重新开始/清除：取消后 .part/.state 已删除'
+    Start-Sleep -Milliseconds 1200
+    $m9 = Get-Ids9
+    $off1400 = -not [W]::IsWindowEnabled($m9[1400])
+    $off1401 = -not [W]::IsWindowEnabled($m9[1401])
+    "  取消之后: 1400 灰=$off1400  1401 灰=$off1401  (期望 True True)"
+    Check ($off1400 -and $off1401) '重新开始/清除：已取消的行 1400/1401 灰显'
+    # 重新开始（右键菜单命令号 1511；走同一个 WM_COMMAND 分支，脚本才好触发）
+    [W]::Click($hwnd9, 1511)
+    $started9 = $false
+    $end11 = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $end11 -and -not $p9.HasExited) {
+      Start-Sleep -Milliseconds 400
+      $lg9 = if (Test-Path "$cv\download.log") { Get-Content "$cv\download.log" -Encoding UTF8 -Raw } else { '' }
+      if ($lg9 -match '重新开始:' -and (Test-Path "$cv\$cvFile.part")) { $started9 = $true; break }
+    }
+    $m9 = Get-Ids9
+    $btn9 = if ($m9.ContainsKey(1400)) { [W]::Txt($m9[1400]) } else { '(无)' }
+    $on1400 = if ($m9.ContainsKey(1400)) { [W]::IsWindowEnabled($m9[1400]) } else { $false }
+    "  重新开始之后: 1400=[$btn9] 可用=$on1400  part=$((Test-Path "$cv\$cvFile.part"))  (期望 [停止] / True / True)"
+    Check $started9 '重新开始：从零重新开始下载（.part 重新出现，日志有[重新开始]）'
+    Check ($btn9 -eq '停止' -and $on1400) '重新开始：那一行又变成下载中（1400=[停止] 可用）'
+    # 再取消一次，然后“清除”：文件行从列表里消失（这个任务只剩一行“已取消”的占位行）
+    [W]::Click($hwnd9, 1401)
+    Answer-Confirm '确认取消'
+    $gone9b = $false
+    $end12 = (Get-Date).AddSeconds(25)
+    while ((Get-Date) -lt $end12 -and -not $p9.HasExited) {
+      Start-Sleep -Milliseconds 400
+      if (-not (Test-Path "$cv\$cvFile.part") -and -not (Test-Path "$cv\$cvFile.state")) { $gone9b = $true; break }
+    }
+    Check $gone9b '重新开始后再取消：断点又能删掉'
+    [W]::Click($hwnd9, 1512)
+    $rows9 = -1
+    $end13 = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $end13 -and -not $p9.HasExited) {
+      Start-Sleep -Milliseconds 400
+      $m9 = Get-Ids9
+      $lg9 = if (Test-Path "$cv\download.log") { Get-Content "$cv\download.log" -Encoding UTF8 -Raw } else { '' }
+      if ($m9.ContainsKey(1017)) { $rows9 = [int][W]::Send($m9[1017], $LVM_GETITEMCOUNT, 0, 0) }
+      if (($lg9 -match '已从列表清除') -and $rows9 -eq 1) { break }
+    }
+    $sum9 = if ($m9.ContainsKey(1028)) { [W]::Txt($m9[1028]) } else { '(无汇总行)' }
+    "  清除之后: 左侧行数=$rows9 (期望 1 = 只留下这个任务的占位行)  汇总行=$sum9"
+    Check ($lg9 -match '已从列表清除') '清除：日志有[已从列表清除]'
+    Check ($rows9 -eq 1) '清除：文件行消失（只剩任务的占位行）'
+    Check ($sum9 -notmatch '已停止') '清除：汇总行不再写“已停止”'
+    if (-not $p9.HasExited) {
+      [W]::PostMessageW($hwnd9, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+      if (-not $p9.WaitForExit(60000)) { Stop-Process -Id $p9.Id -Force }
+    }
+    "  退出码=$($p9.ExitCode)  (期望 130)"
+    Check ($p9.ExitCode -eq 130) '重新开始/清除：关闭时退出码 130（有被取消的文件）'
+    Get-Content "$cv\download.log" -Encoding UTF8 | Select-Object -Last 10 | ForEach-Object { "    $_" }
+  }
 }
 if ($MultiTabTest) {
   Write-Host '=== 9) 多文件：左侧行数与右侧 Tab 页数一致 ==='

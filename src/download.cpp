@@ -497,6 +497,98 @@ bool Engine::queueAccepting() const {
   return running_.load() > 0 && !stopWorkers_;
 }
 
+// “重新开始”：断点可能已经删了（取消）、也可能还在（停止/失败），一律清空重下。
+// 会话还在正常收任务就立即塞回队列；已经停下来则由调用方再跑一次 run()。
+bool Engine::restartFile(size_t idx, std::vector<std::string>* notes) {
+  const bool live = running_.load() > 0;
+  if (live && !queueAccepting()) return false;  // 收尾中，塞进去没人消费
+  std::vector<std::pair<int, FileJob*>> again;
+  std::string name;
+  {
+    std::lock_guard<std::mutex> lk(jobsMu_);
+    if (idx >= jobs_.size()) return false;
+    FileJob& f = *jobs_[idx];
+    if (f.nRunning.load() > 0) return false;  // 还有分块在中途中，稍等再点
+    bool restartable =
+        f.discarded.load() || f.failedFlag.load() || f.canceledByUser.load() || f.cancelRequested.load();
+    if (!restartable || f.complete.load() || f.skipped) return false;
+    name = f.res.fileName();
+    // 从零开始：断点、哈希、进度、站点封禁记录全部清掉。
+    // purge 队列时先把 cancelRequested 留着（true），免得同时有分块 worker 正在往回塞重试任务
+    f.cancelRequested.store(true);
+    DeleteFileW(u::utf8ToWide(f.partPath).c_str());
+    DeleteFileW(u::utf8ToWide(f.statePath).c_str());
+    {
+      std::lock_guard<std::mutex> ql(qMu_);  // 锁顺序与其它函数一致：jobsMu_ → qMu_
+      for (auto it = q_.begin(); it != q_.end();) {
+        if (it->file == (int)idx) {
+          it = q_.erase(it);
+          --remaining_;
+        } else {
+          ++it;
+        }
+      }
+    }
+    f.discarded.store(false);
+    f.discardOnCancel = false;
+    f.failedFlag.store(false);
+    f.complete.store(false);
+    f.shaOk.store(false);
+    f.hashing.store(false);
+    f.done = 0;
+    f.nDone = 0;
+    f.nFailed = 0;
+    f.nRunning = 0;
+    f.finalError.clear();
+    f.meter.reset();
+    srcBadResize(f);
+    {
+      std::lock_guard<std::mutex> fl(f.mu);
+      f.chunks.clear();
+    }
+    planChunks(f, notes);  // 重新分块 + 预分配新的 .part（按当前的 st_.chunkBytes()）
+    if (f.chunks.empty() || f.failedFlag.load()) {
+      // 连 .part 都建不出来（目录没权限之类）：断点已经删了，标记成“已取消”让右键还能清除/重试
+      f.discarded.store(true);
+      return false;
+    }
+    f.cancelRequested.store(false);
+    f.canceledByUser.store(false);
+    again.push_back({(int)idx, &f});
+    if (live) pushChunksLocked(again);
+  }
+  lg::info("重新开始: " + name + "（已清空断点，从零下载）");
+  return true;
+}
+
+// “清除”：只把这一行从任务列表里移掉。任务里其它文件的下标要跟着前移，
+// 否则队列里排着的分块会按旧下标找错文件（所以连 q_ 一起改）。
+bool Engine::removeFile(size_t idx) {
+  std::lock_guard<std::mutex> lk(jobsMu_);
+  if (idx >= jobs_.size()) return false;
+  FileJob& f = *jobs_[idx];
+  if (f.nRunning.load() > 0) return false;
+  if (!f.discarded.load()) return false;  // 只有用过“取消”（断点已删）的行才能清除
+  std::string out = f.outPath;
+  {
+    // 锁顺序与其它函数一致：jobsMu_ → qMu_
+    std::lock_guard<std::mutex> ql(qMu_);
+    for (auto it = q_.begin(); it != q_.end();) {
+      if (it->file == (int)idx) {
+        it = q_.erase(it);
+        --remaining_;
+      } else {
+        if (it->file > (int)idx) --it->file;
+        ++it;
+      }
+    }
+    qCv_.notify_all();
+  }
+  jobs_.erase(jobs_.begin() + (std::ptrdiff_t)idx);
+  plannedOut_.erase(u::lower(out));  // 同一会话里再添加同一个文件时还能按默认路径放
+  return true;
+}
+
 bool Engine::fileDiscarded(size_t idx) const {
   std::lock_guard<std::mutex> lk(jobsMu_);
   if (idx >= jobs_.size()) return false;

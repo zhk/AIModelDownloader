@@ -183,6 +183,21 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   250ms 定时器在没有下载在跑时也会调一次 `updateFileButtons()`，让 1400 的文字跟着选中行变。
   **自动化脚本点“取消”后必须回答这个确认框**（找 `#32770` 标题“确认取消”，`PostMessage WM_COMMAND` + `IDYES`=6），
   见 `test-gui.ps1` 的 `Answer-Confirm`。
+- **已取消（`discarded`）的行右键还能“重新开始 / 清除”**（`IDC_RESTART_FILE`=1511 / `IDC_CLEAR_FILE`=1512，
+  只作命令号、不是控件；`showFileMenu()` 里按 `discarded` 决定是否可用，`WM_COMMAND` 也接了这两个编号，
+  自动化脚本直接 `WM_COMMAND` 就能触发）：
+  - `重新开始（清空断点重下）` → `Engine::restartFile(idx, &notes)`：删掉 `.part/.state`、复位
+    `discarded/canceled/failedFlag/complete/done/nDone/nRunning` 与站点封禁表，`chunks.clear()` 后重新
+    `planChunks()`（所以一定是按当前 `chunk_mb` 从头下）。会话还在正常收任务就 `pushChunksLocked()` 塞回
+    当前队列；会话已停就由界面 `resumeWorkerLoop()` 再跑一遍 `run()`（同一行原地开始，不新建任务）。
+    实现细节：复位前先把 `cancelRequested` 置 true 再清 `q_` 里属于它的任务，最后才清零标志、再排队 ——
+    否则正在收尾的分块 worker 会把重试任务塞回队列，同一块被下发两次。`planChunks()` 失败（建不出
+    `.part`）时标记回 `discarded`，用户还能清除或再试。
+  - `清除（从列表移除）` → `Engine::removeFile(idx)`：只允许 `discarded` 且 `nRunning==0` 的行；`jobs_.erase()`
+    之后**必须把 `q_` 里排着的任务下标一起前移**（`jobs_` 下标就是任务里的文件号，不移会下错文件），
+    并 `remaining_--`；顺手清掉 `plannedOut_` 里的路径。界面把 `g.selFile` 置 -1、清 `resumeRetrySel`
+    （序号整体前移，定时器不能再按旧序号找行），`buildRows()` 会把空会话换成“已取消”占位行。
+  `-RestartCancelTest` 覆盖这两条路（.part 重新出现 + 1400 回到 `停止`、清除后文件行消失、退出码 130）。
 - **左侧列表的行号 ≠ 全局文件序号**：`App::rows` 是 `RowRef{file, sess}` 数组（`file < 0` 表示这一行是
   某个会话的“正在解析 / 解析失败 / 已取消”占位行，`sess` 是 `g.sessions` 下标），`buildRows()` 按会话顺序生成，
   `rowForFile()` / `fileAtRow()` 互查；`lParam` 存文件序号（占位行 -1），`LVN_ITEMCHANGED` / `NM_DBLCLK` /
@@ -249,7 +264,8 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   无窗口模式（`--init/--list/--info`）也按这个约定：`--info` 有解析失败项时退出码 1，参数不合法（例如
   `--sha256 zz`）退出码 2。
 - **断点文件**：下载目录下 `<文件名>.part` + `<文件名>.state`（JSON，记录每块状态）。删掉即从零重下。
-  `.state` 里记了 `chunk` 大小，`Settings::chunkMB` **默认 64**（旧版 16），改分块大小后旧 `.state` 会被忽略并从头下载。
+  `.state` 里记了 `chunk` 大小，`Settings::chunkMB` **默认 512**（旧版 64 / 16），改分块大小后旧 `.state` 会被忽略并从头下载。
+  文件较小时 `planChunks()` 会自动按线程数细分（`wantBlocks = threads*3`），所以调大默认值不会让小文件退化成单连接。
 - **sha256 台账**（`Settings::hashSkip`，ini 键 `hash_skip = 1`，默认开）：下完一个文件就把哈希写进
   文件旁的 `<文件名>.sha256.txt` 和下载目录汇总的 `sha256.txt`（`<sha256>  <文件名>` 一行一条）。
   下载前 `ensureLedger()`（懒加载，只读台账文件，**不读 `jobs_`**）+ `scanLocalHashes()`
@@ -299,9 +315,10 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest` 通过
+2. `.\test-gui.ps1 -PerFileTest -StopCancelTest -RestartCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest` 通过
    （GUI 用例含：停止退出码 130 → 续传 → sha256 正确；停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；
    `-StopCancelTest` 验证**已经停止的行也能“取消”**（进程还活着时断点就消失、1400/1401 灰显、汇总行的 `已停止 N` 减掉）；
+   `-RestartCancelTest` 验证已取消的行右键 `重新开始`（.part 重新出现、1400 回到 `停止`）与 `清除`（文件行消失）；
    多文件左侧行数与右侧 Tab 页数一致；停止后 1400 按钮文字变 `继续`、点一下在同一行上接着下、断点还在、
    可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下；`-ResolveRowTest` 验证解析期间左侧有
    “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1；`-ProbeTest` 验证对话框里的“检测资源 + 勾选下载”）。
@@ -327,4 +344,5 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   大模型（几百 MB、没有台账记录）认不出来，会照样下一遍 —— 这是有意的（扫盘算哈希太慢）。
   同名文件本来就有“同大小即跳过”的旧行为兜底；台账里记过的文件（自己下过的）换名也能复用。
   硬链接要求同一卷，跨卷自动退回复制（会多占空间，日志里写“已复制本地同样的文件”）。
-- “继续”只能救断点还在的文件：用过 `取消` 的文件 `.part/.state` 已删，只能重新添加任务。
+- “继续”只能救断点还在的文件：用过 `取消` 的文件 `.part/.state` 已删，右键 `重新开始` 会按原解析结果从零重下
+  （或 `清除` 把那一行移掉）；断点没了就救不回来，不是 bug。
