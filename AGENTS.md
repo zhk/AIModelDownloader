@@ -196,8 +196,10 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   - `清除（从列表移除）` → `Engine::removeFile(idx)`：只允许 `discarded` 且 `nRunning==0` 的行；`jobs_.erase()`
     之后**必须把 `q_` 里排着的任务下标一起前移**（`jobs_` 下标就是任务里的文件号，不移会下错文件），
     并 `remaining_--`；顺手清掉 `plannedOut_` 里的路径。界面把 `g.selFile` 置 -1、清 `resumeRetrySel`
-    （序号整体前移，定时器不能再按旧序号找行），`buildRows()` 会把空会话换成“已取消”占位行。
-  `-RestartCancelTest` 覆盖这两条路（.part 重新出现 + 1400 回到 `停止`、清除后文件行消失、退出码 130）。
+    （序号整体前移，定时器不能再按旧序号找行）；**任务里一个文件都不剩时把 `Session::cleared` 置真**，
+    `buildRows()` 与 `isPendingSession()` 都跳过它 —— 左侧列表里这条任务彻底消失（不再留“已取消”占位行，
+    汇总行回到 `尚未添加模型`），`sessionNeedsResume()` 也排除它，不会点“继续”又把它拉出来。
+  `-RestartCancelTest` 覆盖这两条路（.part 重新出现 + 1400 回到 `停止`、清除后左侧行数归 0、退出码 130）。
 - **左侧列表的行号 ≠ 全局文件序号**：`App::rows` 是 `RowRef{file, sess}` 数组（`file < 0` 表示这一行是
   某个会话的“正在解析 / 解析失败 / 已取消”占位行，`sess` 是 `g.sessions` 下标），`buildRows()` 按会话顺序生成，
   `rowForFile()` / `fileAtRow()` 互查；`lParam` 存文件序号（占位行 -1），`LVN_ITEMCHANGED` / `NM_DBLCLK` /

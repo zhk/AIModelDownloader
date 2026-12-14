@@ -145,6 +145,8 @@ struct Session {
   int lastRc = 0;
   bool running = false;
   bool done = false;
+  // 这个任务的文件全被右键“清除”掉了：左侧列表不再给它留“已取消”占位行（列表里彻底没有它）
+  bool cleared = false;
 };
 
 // 左侧列表的一行：file >= 0 是聚合后的全局文件序号；file < 0 是某个会话“还在解析/解析失败”的占位行
@@ -529,7 +531,7 @@ static bool anyRunning() {
 
 // 跑完了但没全部成功：停止过（断点还在）或有失败项。这种会话点“继续”就能接着传
 static bool sessionNeedsResume(const Session* s) {
-  if (!s || s->running || !s->engine || !s->engine->idle()) return false;
+  if (!s || s->running || s->cleared || !s->engine || !s->engine->idle()) return false;
   if (s->engine->stoppedFiles() > 0) return true;
   if (s->engine->cancelled()) return true;
   return s->lastRc == 1;
@@ -553,8 +555,11 @@ static int discardedFileCount() {
 }
 
 // 还没有任何文件行的会话（正在解析，或解析完全失败）：在左侧列表里占一行，
-// 这样中途添加任务时“正在解析…”显示在自己的那一行，不去占用整体信息那一行
-static bool isPendingSession(const Session* s) { return s && s->engine && s->engine->fileCount() == 0; }
+// 这样中途添加任务时“正在解析…”显示在自己的那一行，不去占用整体信息那一行。
+// 文件被右键“清除”干净的会话（cleared）不算：用户就是要把这一条从列表里去掉
+static bool isPendingSession(const Session* s) {
+  return s && s->engine && !s->cleared && s->engine->fileCount() == 0;
+}
 
 static int pendingSessionCount() {
   int n = 0;
@@ -578,7 +583,8 @@ static const wchar_t* pendingStatusText(const Session& s) {
   return L"解析失败";
 }
 
-// 按会话顺序生成左侧列表的行：解析中的会话先占一行，紧接着是它自己的文件
+// 按会话顺序生成左侧列表的行：解析中的会话先占一行，紧接着是它自己的文件。
+// 文件全被“清除”掉的会话一行都不留（否则清完了还会挂一条“已取消”的空条目）
 static void buildRows() {
   g.rows.clear();
   int gidx = 0;
@@ -586,7 +592,10 @@ static void buildRows() {
     Session* s = g.sessions[si].get();
     if (!s->engine) continue;
     size_t n = s->engine->fileCount();
-    if (n == 0) g.rows.push_back(RowRef{-1, (int)si});
+    if (n == 0) {
+      if (!s->cleared) g.rows.push_back(RowRef{-1, (int)si});
+      continue;
+    }
     for (size_t i = 0; i < n; ++i) g.rows.push_back(RowRef{gidx++, (int)si});
   }
 }
@@ -1495,6 +1504,8 @@ static void clearSelectedFile() {
   g.resumeRetrySel = -1;  // 后面的文件序号整体前移了，别让重试定时器再找错行
   g.resumeRetryUsed = 0;
   g.selFile = -1;
+  // 这个任务的文件全清光了：连“已取消”占位行也不再显示（列表里彻底看不到这个任务）
+  if (s->engine->fileCount() == 0) s->cleared = true;
   lg::info("已从列表清除: " + sf.name);
   refreshProgress();
 }

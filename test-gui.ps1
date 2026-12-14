@@ -687,13 +687,14 @@ if ($RestartCancelTest) {
       $m9 = Get-Ids9
       $lg9 = if (Test-Path "$cv\download.log") { Get-Content "$cv\download.log" -Encoding UTF8 -Raw } else { '' }
       if ($m9.ContainsKey(1017)) { $rows9 = [int][W]::Send($m9[1017], $LVM_GETITEMCOUNT, 0, 0) }
-      if (($lg9 -match '已从列表清除') -and $rows9 -eq 1) { break }
+      if (($lg9 -match '已从列表清除') -and $rows9 -eq 0) { break }
     }
     $sum9 = if ($m9.ContainsKey(1028)) { [W]::Txt($m9[1028]) } else { '(无汇总行)' }
-    "  清除之后: 左侧行数=$rows9 (期望 1 = 只留下这个任务的占位行)  汇总行=$sum9"
+    "  清除之后: 左侧行数=$rows9 (期望 0 = 文件行和任务占位行都不留)  汇总行=$sum9"
     Check ($lg9 -match '已从列表清除') '清除：日志有[已从列表清除]'
-    Check ($rows9 -eq 1) '清除：文件行消失（只剩任务的占位行）'
+    Check ($rows9 -eq 0) '清除：文件行消失，任务占位行也不再显示（左侧列表清空）'
     Check ($sum9 -notmatch '已停止') '清除：汇总行不再写“已停止”'
+    Check ($sum9 -eq '尚未添加模型') '清除：汇总行回到[尚未添加模型]'
     if (-not $p9.HasExited) {
       [W]::PostMessageW($hwnd9, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
       if (-not $p9.WaitForExit(60000)) { Stop-Process -Id $p9.Id -Force }
