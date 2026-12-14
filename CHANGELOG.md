@@ -146,26 +146,30 @@
 
 ### 实测（本轮）
 
-三种编译都过（MSVC / clang / CMake），两套自测全绿：`test-cli.ps1` 与 `test-cli.ps1 -ResumeTest` 退出码都是 `0`
-（`全部用例通过`）；`test-gui.ps1 -PerFileTest -StopCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest`
-退出码 `0`（**共 55 项检查，0 项不符合期望**）。
+三种编译都过（MSVC / clang / CMake，都无 warning），
+`test-gui.ps1 -PerFileTest -StopCancelTest -RestartCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest`
+退出码 `0`（**共 77 项检查，0 项不符合期望**）。控制台版已删除，不再有 `amdl.exe` / `test-cli.ps1`。
 
-- 编译产物（都无 warning）：MSVC `build\amdl.exe` 720 896 / `build\amdlg.exe` 779 264 字节
-  （`ProductName AIModelDownloader`、`ProductVersion 1.2.0.0`）；
-  `build.ps1 -Clang -OutDir build_clang` → `amdl.exe` 923 136 / `amdlg.exe` 958 464 字节；
-  CMake → `build_cmake\Release\amdl.exe` 721 408 / `amdlg.exe` 780 288 字节。
-- `-StopCancelTest`（10 项子断言全 OK）：`--max-time 5` 停在 `10.85 MB / 418 MB` 那一拍 **`.part` 与 `.state`
-  就已经都在**（改成停止时补一次存盘之后）；`取消`(1401) 可用、汇总行写 `已停止 1`；点【是】之后
-  进程还活着时 `part=False state=False`（走“延迟删除”，当时还有分块没退出），日志有
-  `已取消并删除断点: model.onnx`，1400 回到 `停止` 且与 1401 一起灰显、汇总行的 `已停止` 减掉，
-  退出码 `130`，关窗后 `.state` 没被写回来。
-- `-ResumeTest`（10 项子断言全 OK）：`--max-time 6` 停在 `11.85 MB / 418 MB`（汇总行末尾 `已停止 1`、
+- 编译产物：MSVC `build\amdlg.exe` 849 408 字节（`ProductName AIModelDownloader`、`ProductVersion 1.2.0.0`）；
+  `build.ps1 -Clang -OutDir build_clang` → 1 050 112 字节；CMake → `build_cmake\Release\amdlg.exe` 850 432 字节。
+  `build\` 里旧的控制台版 `amdl.exe` 已一并删掉，免得跑到旧行为。
+- `-StopCancelTest`（10 项子断言全 OK）：`--max-time 5` 停在 `12.00 MB / 418 MB` 那一拍 **`.part` 与 `.state`
+  就已经都在**（停止时补一次存盘）；`取消`(1401) 可用、汇总行写 `已停止 1`；点【是】之后进程还活着时
+  `part=False state=False`（走“延迟删除”，当时还有分块没退出），日志有 `已取消并删除断点: model.onnx`，
+  1400 回到 `停止` 且与 1401 一起灰显、汇总行的 `已停止` 减掉，退出码 `130`，关窗后 `.state` 没被写回来。
+- `-ResumeTest`（10 项子断言全 OK）：`--max-time 6` 停在 `28.00 MB / 418 MB`（汇总行末尾 `已停止 1`、
   1400 文字 `[继续]` 且可用）→ 点一下汇总行变回 `下载中 1 / 全部 1`、1400 回到 `[停止]`、左侧仍是那一行
   （`LVM_GETITEMCOUNT=1`）、`.part/.state` 还在；第二次停止后 1400 又变 `[继续]`，关窗退出码 `130`、断点仍在。
-  **点早了也能自动续上**（本轮实测时间线）：`22:33:19 已达到 --max-time 时限` + 同一秒
-  `任务正在收尾（分块正在中断），收尾完成后自动继续这一项` → `22:33:22 已停止，保留断点可续传: model.onnx`
-  → 同秒 `准备继续: model.onnx（已完成 2/105 块）` + `收尾完成，已自动继续（按断点续传）`，全程不用人再点一遍。
-- 主流程：点 1400 停止 → 退出码 `130`、`.part/.state` 保留；再次启动续传 → 退出码 `0`，
+  **点早了也能自动续上**（实测时间线）：`20:37:39 已达到 --max-time 时限` + 同一秒
+  `任务正在收尾（分块正在中断），收尾完成后自动继续这一项` → `20:37:46 已停止，保留断点可续传: model.onnx`
+  → 同秒 `准备继续: model.onnx（已完成 7/105 块）` + `收尾完成，已自动继续（按断点续传）`，全程不用人再点一遍。
+- `-RestartCancelTest`（新增，10 项子断言全 OK）：`已取消` 的行右键 `重新开始` → `.part` 重新出现、
+  1400 回到 `[停止]` 且可用、日志有 `重新开始`，同一行原地重下；再取消后右键 `清除` → 左侧文件行数 `0`
+  （不只剩“已取消”占位行）、汇总行回到 `尚未添加模型`、日志 `已从列表移除`、退出码 `130`。
+- `-ProbeTest`（新增，10 项子断言全 OK）：对话框里 `检测资源` 扫出 `检测到 6 个文件，已勾选 6 个`；
+  `全不选` → `已勾选 0 个`，这时点 `确定并下载` 只弹提示并留在对话框（列表条目 0）；
+  `全选` 后确定 → 主界面 `LVM_GETITEMCOUNT=6`、日志 `按检测结果下载`，退出码 `0`。
+- 主流程：点 1400 停止 → 退出码 `130`、`.part` 438 327 788 + `.state` 1039 字节都在；再次启动续传 → 退出码 `0`，
   418 MB `model.onnx` 的 sha256 = `92b66126e73e6667ef701c253d0a6be8e6709bb6a03436de226b4f64ff3cbf35`。
 - `-PerFileTest`：停止 → 130 且断点在；取消（脚本点【是】）→ 130 且 `.part/.state` 都没了。
 - `-MultiTabTest`：左侧 6 行 = 右侧 6 个 Tab。
@@ -173,14 +177,8 @@
   `跳过下载，已硬链接本地同样的文件 renamed.json（tokenizer.json）`、无 `.part`、复用出 7 031 645 字节。
 - `-ResolveRowTest`：不存在的写法 → 解析期间左侧 `LVM_GETITEMCOUNT(1017)=1`、汇总行始终是
   `已添加 1 个任务，状态见下方列表`（从不出现“正在解析”）、退出码 `1`、那一行留在列表里。
-- `test-cli.ps1 -ResumeTest`：`tokenizer.json` `c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539`、
-  `merges.txt` `599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3`；`--max-time 4` 中断 →
-  退出码 `130` 且 `.part/.state` 都在 → 续传退出码 `0` 且 `model.onnx` sha256 与基线一致；
-  台账跳过 / `#sha256` / `--no-hash-skip` / 自定义站点 / `--list` / `--info` 全部 `[通过]`。
-- 汇总：`共 55 项检查，0 项不符合期望`，脚本退出码 `0`。
-- 界面截图按 **1075 × 740** 的新窗口重拍：`docs\gui-screenshot.png`（下载中，1075×740）、
-  `docs\gui-settings.png`、`docs\gui-multi.png`（6 个文件 / 6 个 Tab）；默认宽度下左侧 6 列
-  （文件 / 状态 / 进度 / 速度 / 剩余 / 分块）不出横向滚动条。
+- 界面截图：`docs\gui-screenshot.png` / `gui-settings.png` / `gui-multi.png` 都是 **1075 × 740** 的主窗口，
+  默认宽度下左侧 6 列（文件 / 状态 / 进度 / 速度 / 剩余 / 分块）不出横向滚动条。
 
 ## [1.2.0] - 2026-12-08
 
