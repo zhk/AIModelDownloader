@@ -98,7 +98,7 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ### 3.4 GUI 相关
 
 - **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+、1500；
-  设置窗 1005~1009、1013/1014、1200~1204、1300+、1450/1451；任务对话框 1501~1504；菜单 2001~（2011 设置、2012 添加任务、2013 继续）；
+  设置窗 1005~1009、1013/1014、1200~1204、1300+、1450/1451；任务对话框 1501~1504、1506~1510；菜单 2001~（2011 设置、2012 添加任务、2013 继续）；
   1470 已停用但编号保留，1505 也停用（原来的独立“继续”按钮，现在复用 1400）但编号保留、只当右键菜单命令号，
   1001/1010/1011/1012 是旧的模型框/开始/停止/清除，已移除但编号保留，1015/1016 是已移除的总进度条/状态栏）。
   新增控件请**追加到枚举末尾**，不要插队，否则测试脚本的映射全部错位。
@@ -123,6 +123,22 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   “添加下载任务”对话框（`IDM_ADD_TASK`=2012 / 按钮 1500）也是隐藏的顶层窗口，打开时禁用主窗，
   `确定并下载`（1503）= 读出多行 EDIT（1502）后立即 `addTask()`，`取消`/Esc（1504 / `IDCANCEL`）关闭。
   消息循环里要对可见的 `hTaskDlg` 调 `IsDialogMessageW()`，否则 Tab/Enter/Esc 不工作。
+- **对话框里的“检测资源”（1506）**：`startProbe()` 起一个 detached `std::thread`（`probeWorker`，
+  自带 `Settings` 拷贝 + 自己的 `SiteRegistry`/`Resolver`，**不碰 `g.sessions`、不下载**），结果写进
+  `shared_ptr<ProbeState>`（`items`/`logs`/`done`），跑完 `PostMessage(WM_APP_PROBE_DONE)`（`WM_APP + 3`）；
+  `WndProc` 里拿 `WPARAM` 里的 `ProbeState*` 跟当前 `g_probe.get()` 比身份，**不一样就丢掉**（改了写法 /
+  关过对话框的旧结果不许覆盖新的）。对话框控件：`1507` 状态行（`probeUpdateStatus()` 统一算
+  `检测到 N 个文件，已勾选 M 个`）、`1508` 带勾选框的 ListView（`lParam` = `g_probe->items` 下标，
+  `probeChecked()` 逐个读 `ListView_GetCheckState`）、`1509` 全选、`1510` 全不选。
+  `1502` 的 `EN_CHANGE` 调 `probeDrop()`（`cancel` + 清清单 + 清 `g_probeSpecs`），`openAddTask()` 也调一次。
+- **勾选结果直接当下载清单**：`closeAddTask(true)` 先判断 `fresh`（`g_probe->done` 且
+  `windowText(hTaskSpecs) == g_probeSpecs`）；fresh 且勾了文件 → `addTaskPreset(specs, picked)` 写进
+  `Session::preset`，`workerLoop` 开头看到 `preset` 非空就**不再解析写法**（日志 `按检测结果下载 N 个文件`）；
+  fresh 但一个都没勾 → 弹提示留在对话框里；**不 fresh（没检测 / 写法改过）→ 退回老的 `addTask(specs)` 全解析** ——
+  这两条路别合并，否则“不检测直接下载”的老用法会坏掉。`startProbe()` 里也要
+  `u::makeDirs` + `lg::setLogFile`，否则只检测不下载时那些日志只进界面、不进 `download.log`。
+  **跨进程测不出来**：`SetWindowTextW`/`GetWindowTextW` 对别的进程的 EDIT 都不生效（既不写也不读），
+  `-ProbeTest` 因此用**命令行预填写法**启动 GUI。
 - 多会话：每次“添加下载任务”生成一个 `Session`（`Settings` 拷贝 + `SiteRegistry` + `Engine` + `std::thread` + `cancel`），
   已有会话继续跑。界面用 `locateFile()/totalFileCount()/snapAt()` 把“全局文件序号”映射回某个会话，跨会话聚合文件列表、
   Tab、整体速度与“下载中 / 全部”计数；`workerLoop(Session*)` 完成时 `PostMessage(WM_APP_DONE, id, rc)`，`onDone()` 按 id 找会话并 join。

@@ -7,6 +7,7 @@
 #       -ResumeTest   停止后选中那一行，[停止]按钮(1400)会变成[继续]，点一下接着传（不用重新添加任务）
 #       -HashSkipTest 写法带 #sha256：GUI 也认，本地已有（改过名也一样）就不再下载
 #       -StopCancelTest 已经停止（--max-time 到点）的文件也能“取消”：断点当场删掉、按钮变灰
+#       -ProbeTest    添加下载任务里点“检测资源”先看清单，勾选后只下勾上的文件（全不选会被拦下）
 # 解析中的任务会在左侧模型列表里占一行（正在解析…），整体信息那一行不再显示解析状态
 param(
   [string]$Exe = '',
@@ -19,6 +20,7 @@ param(
   [switch]$InspectOnly,
   [switch]$PerFileTest,
   [switch]$StopCancelTest,
+  [switch]$ProbeTest,
   [switch]$MultiTabTest,
   [switch]$ResumeTest,
   [switch]$HashSkipTest,
@@ -153,7 +155,8 @@ $idMap = @{ 1001 = '模型输入框(已停用)'; 1002 = '下载目录'; 1003 = '
   1100 = '最近目录'; 1200 = '断点续传'; 1201 = 'sha256校验'; 1202 = '按仓库建子目录'; 1203 = '覆盖已存在'; 1204 = 'sha256台账跳过重复';
   1300 = '站点勾选'; 1400 = '停止/继续（按选中行切换）'; 1401 = '取消'; 1402 = '文件详情Tab';
   1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消';
-  1500 = '添加下载任务'; 1501 = '任务对话框提示'; 1502 = '任务模型输入'; 1503 = '任务-确定并下载'; 1504 = '任务-取消' }
+  1500 = '添加下载任务'; 1501 = '任务对话框提示'; 1502 = '任务模型输入'; 1503 = '任务-确定并下载'; 1504 = '任务-取消';
+  1506 = '任务-检测资源'; 1507 = '任务-检测状态'; 1508 = '任务-资源列表(带勾选)'; 1509 = '任务-全选'; 1510 = '任务-全不选' }
 # 1470 已停用（左侧列表“进度”列改成自绘：上百分比 + 下彩色条，没有控件可枚举）
 # 1505 已停用（不再单独放“继续”按钮，1400 会按选中行切成“继续”），编号保留，只作右键菜单命令号
 # 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
@@ -282,9 +285,9 @@ if ($th -eq [IntPtr]::Zero) {
 } else {
   $taskIds = @{}
   foreach ($k in (Get-Kids $th)) { if ($k.Id -gt 0) { $taskIds[$k.Id] = $k.H } }
-  $taskMissing = @(@(1501, 1502, 1503, 1504) | Where-Object { -not $taskIds.ContainsKey($_) })
+  $taskMissing = @(@(1501, 1502, 1503, 1504, 1506, 1507, 1508, 1509, 1510) | Where-Object { -not $taskIds.ContainsKey($_) })
   foreach ($need in $taskMissing) { Write-Host "任务对话框缺少控件: $need $($idMap[$need])" }
-  Check ($taskMissing.Count -eq 0) '添加下载任务对话框控件齐全 1501~1504'
+  Check ($taskMissing.Count -eq 0) '添加下载任务对话框控件齐全 1501~1504 / 1506~1510（检测资源 + 资源列表 + 全选/全不选）'
   "任务对话框控件齐全；模型输入框已由命令行预填，点【确定并下载】"
   [W]::Click($th, 1503)
 }
@@ -637,6 +640,97 @@ if ($MultiTabTest) {
     if (-not $p5.WaitForExit(60000)) { Stop-Process -Id $p5.Id -Force }
   }
 }
+if ($ProbeTest) {
+  Write-Host '=== 9b) 添加下载任务里“检测资源”：先看清单、勾选后只下勾上的文件 ==='
+  $pb = Join-Path $Tmp 'probe'
+  Remove-Item $pb -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path $pb | Out-Null
+  $pbCfg = Join-Path $pb 'pb.ini'
+  $cliExe5 = Join-Path (Split-Path $Exe) 'amdl.exe'
+  if (Test-Path $cliExe5) { & $cliExe5 --init --config $pbCfg -o $pb -c 4 -t 6 -s hf,hf-mirror | Out-Null }
+  $spec8 = 'Xenova/bert-base-uncased/*.json'
+  # 跨进程给 EDIT 写/读文本都不行（SetWindowTextW 到了别的进程的控件上不生效，
+  # GetWindowTextW 也读不回来），所以用命令行把写法交给应用自己预填（进程内 SetWindowText）
+  $p8 = Start-Process -FilePath $Exe -ArgumentList @($spec8, '--config', $pbCfg) -PassThru
+  $hwnd8 = Wait-MainHwnd $p8
+  if ($hwnd8 -eq [IntPtr]::Zero) {
+    Write-Host '!! 主窗口没起来，跳过检测资源用例'
+    Check $false '检测资源：主窗口能打开'
+  } else {
+    function Get-MainIds8 { $m = @{}; foreach ($k in (Get-Kids $hwnd8)) { if ($k.Id -gt 0) { $m[$k.Id] = $k.H } }; return $m }
+    function Get-Rows8 { $m = Get-MainIds8; if ($m.ContainsKey(1017)) { return [int][W]::Send($m[1017], $LVM_GETITEMCOUNT, 0, 0) }; return 0 }
+    [W]::Click($hwnd8, 1500)
+    Start-Sleep -Milliseconds 700
+    $td = Get-TaskHwnd
+    Check ($td -ne [IntPtr]::Zero) '检测资源：添加下载任务对话框能打开'
+    if ($td -ne [IntPtr]::Zero) {
+      $tdIds = @{}
+      foreach ($k in (Get-Kids $td)) { if ($k.Id -gt 0) { $tdIds[$k.Id] = $k.H } }
+      $probeMissing = @(@(1506, 1507, 1508, 1509, 1510) | Where-Object { -not $tdIds.ContainsKey($_) })
+      foreach ($need in $probeMissing) { Write-Host "任务对话框缺少控件: $need $($idMap[$need])" }
+      Check ($probeMissing.Count -eq 0) '检测资源：控件齐全（1506 检测 / 1507 状态 / 1508 清单 / 1509 全选 / 1510 全不选）'
+      "  写法: $spec8（命令行预填）  点【检测资源】…"
+      [W]::Click($td, 1506)
+      $dl8 = (Get-Date).AddSeconds(90)
+      $n8 = 0
+      while ((Get-Date) -lt $dl8 -and -not $p8.HasExited) {
+        Start-Sleep -Milliseconds 500
+        $n8 = [int][W]::Send($tdIds[1508], $LVM_GETITEMCOUNT, 0, 0)
+        if ($n8 -ge 2) { break }
+      }
+      $st8 = [W]::Txt($tdIds[1507])
+      "  检测到 $n8 个文件；状态行: $st8  (期望 >=2，且写 检测到 N 个文件，已勾选 N 个)"
+      Check ($n8 -ge 2) '检测资源：清单里列出了解析出来的多个文件'
+      Check (($st8 -match "检测到 $n8 个文件") -and ($st8 -match "已勾选 $n8 个")) '检测资源：状态行写“检测到 N 个文件，已勾选 N 个”（默认全勾）'
+      # 全不选 → 点确定应被拦下
+      [W]::Click($td, 1510)   # 全不选
+      Start-Sleep -Milliseconds 400
+      $st9 = [W]::Txt($tdIds[1507])
+      "  点【全不选】后状态行: $st9  (期望 已勾选 0 个)"
+      Check ($st9 -match '已勾选 0 个') '检测资源：全不选后状态行写“已勾选 0 个”'
+      [W]::Click($td, 1503)   # 确定并下载
+      $box = [IntPtr]::Zero
+      $dl9 = (Get-Date).AddSeconds(8)
+      while ((Get-Date) -lt $dl9) {
+        $box = [W]::FindWindowW('#32770', '提示')
+        if ($box -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 200
+      }
+      if ($box -ne [IntPtr]::Zero) { [W]::PostMessageW($box, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null }  # IDOK
+      Start-Sleep -Milliseconds 700
+      $rows9 = Get-Rows8
+      $dlgStillOpen = ([W]::FindWindowW('AmdlAddTaskWindowClass', '添加下载任务') -ne [IntPtr]::Zero)
+      "  一个都没勾时点【确定并下载】: 弹提示框=$($box -ne [IntPtr]::Zero)  对话框还开着=$dlgStillOpen  主列表行数=$rows9  (期望 True True 0)"
+      Check (($box -ne [IntPtr]::Zero) -and $dlgStillOpen -and $rows9 -eq 0) '检测资源：一个都没勾时不会开始下载（提示后留在对话框里）'
+      # 全选 → 确定 → 按检测结果建任务
+      [W]::Click($td, 1509)   # 全选
+      Start-Sleep -Milliseconds 400
+      $stA = [W]::Txt($tdIds[1507])
+      Check ($stA -match "已勾选 $n8 个") '检测资源：全选后状态行又回到“已勾选 N 个”'
+      [W]::Click($td, 1503)
+      $dlA = (Get-Date).AddSeconds(30)
+      $rows8 = 0
+      while ((Get-Date) -lt $dlA -and -not $p8.HasExited) {
+        Start-Sleep -Milliseconds 500
+        $rows8 = Get-Rows8
+        if ($rows8 -ge $n8) { break }
+      }
+      "  点【确定并下载】后主列表行数=$rows8  (期望 $n8)"
+      Check ($rows8 -eq $n8) "检测资源：按勾选结果只建了勾选的 $n8 个下载任务"
+      $lg8 = if (Test-Path "$pb\download.log") { Get-Content "$pb\download.log" -Encoding UTF8 -Raw } else { '' }
+      Check ($lg8 -match '按勾选的 \d+ 个文件添加任务') '检测资源：日志写“按勾选的 N 个文件添加任务”'
+      Check ($lg8 -match "按检测结果下载 $n8 个文件") '检测资源：下载走的是检测结果（不再重新解析写法）'
+      Start-Sleep -Milliseconds 800
+      if (-not $p8.HasExited) {
+        [W]::PostMessageW($hwnd8, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
+        if (-not $p8.WaitForExit(60000)) { Stop-Process -Id $p8.Id -Force }
+      }
+      "  关闭后退出码=$($p8.ExitCode)  (期望 0 或 130)"
+      Check ($p8.ExitCode -eq 0 -or $p8.ExitCode -eq 130) '检测资源：用完能正常关窗退出'
+    }
+  }
+}
+
 if ($HashSkipTest) {
   Write-Host '=== 10) 写法带 #sha256：GUI 也认，本地已有（哪怕改过名）就不再下载 ==='
   $hs = Join-Path $Tmp 'hashskip'

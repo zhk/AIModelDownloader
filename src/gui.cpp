@@ -38,6 +38,8 @@
 
 #define WM_APP_FILES (WM_APP + 1)
 #define WM_APP_DONE (WM_APP + 2)
+// 添加下载任务对话框里“检测资源”的后台线程跑完了（结果在 g_probe 里）
+#define WM_APP_PROBE_DONE (WM_APP + 3)
 
 enum {
   IDC_SPECS = 1001,
@@ -91,6 +93,12 @@ enum {
   IDC_TASK_OK,
   IDC_TASK_CANCEL,
   IDC_RESUME,  // 已不再做成主界面按钮（1400 会切成“继续”），只作右键菜单“继续下载”的命令号，编号保留
+  // 添加下载任务对话框里的“检测资源”相关控件（追加在末尾，别插队，test-gui.ps1 里有 ID 映射）
+  IDC_TASK_PROBE,   // 1506 检测资源
+  IDC_TASK_STATUS,  // 1507 检测状态（静态文本）
+  IDC_TASK_LIST,    // 1508 解析出来的资源列表（带勾选框）
+  IDC_TASK_ALL,     // 1509 全选
+  IDC_TASK_NONE,    // 1510 全不选
 };
 
 enum {
@@ -121,6 +129,9 @@ struct Session {
   Settings st;
   std::string revOverride;
   std::vector<std::string> specs;
+  // 非空 = 用户在“添加下载任务”里先“检测资源”并勾好了要下载的文件：workerLoop 直接按这份清单
+  // 建文件，不再重新解析（否则勾选就没意义了）。空的走原来的“按写法解析”流程。
+  std::vector<Resolved> preset;
   std::unique_ptr<SiteRegistry> reg;
   std::unique_ptr<Engine> engine;
   std::thread worker;
@@ -144,6 +155,9 @@ struct App {
   HWND hSave = nullptr, hLoad = nullptr;
   HWND hAddTask = nullptr;
   HWND hTaskDlg = nullptr, hTaskSpecs = nullptr;
+  // “检测资源”：解析出来的资源列表（带勾选）、状态行、检测按钮、全选/全不选
+  HWND hTaskList = nullptr, hTaskStatus = nullptr, hTaskProbe = nullptr;
+  HWND hTaskAll = nullptr, hTaskNone = nullptr;
   // 文件列表标题行右侧的两个按钮：1400 会按选中行切换“停止”/“继续”（不再单独放“继续”按钮）
   HWND hStopFile = nullptr, hCancelFile = nullptr;
   std::wstring stopBtnText;  // 1400 上次的文字，避免每帧 SetWindowText
@@ -201,6 +215,20 @@ struct App {
 };
 
 static App g;
+
+// “检测资源”的后台解析状态：“添加下载任务”里点一次检测，后台线程把写法解析成文件清单，
+// 结果发 WM_APP_PROBE_DONE 回来填到列表里给用户勾选。界面关掉对话框时会 cancel，
+// 线程自己发现就收摊（结果没人要就丢），所以用 shared_ptr 而不是裸指针。
+struct ProbeState {
+  std::atomic<bool> cancel{false};
+  std::atomic<bool> done{false};  // 探测线程写完 items/logs 之后 release 置位，界面 acquire 读
+  std::vector<Resolved> items;    // 检测到的文件（可能来自多个写法）
+  std::vector<std::string> logs;  // 站点 notes / 警告，done 之后一次性写进日志窗
+  std::string error;              // 整体失败原因（没勾站点、HTTP 起不来…）
+};
+static std::shared_ptr<ProbeState> g_probe;  // 最近一次（或正在跑的）检测
+static bool g_probeFilled = false;           // 这份结果已经填进列表了吗
+static std::wstring g_probeSpecs;            // 检测时用的写法文本：写法改过就作废旧结果
 
 // 前向声明（定义在文件后面）
 static void applyCliOverrides();
@@ -1061,6 +1089,28 @@ static void workerLoop(Session* s) {
     }
     Resolver rs(*s->reg, s->st);
     rs.revOverride = s->revOverride;
+    if (!s->preset.empty()) {
+      // 用户在“添加下载任务”里先“检测资源”并勾好了要下的文件：直接用这份清单，
+      // 不再按写法解析（否则用户取消掉的勾选又会被重新解析出来）
+      lg::info("按检测结果下载 " + std::to_string(s->preset.size()) + " 个文件");
+      for (auto& r : s->preset) {
+        if (s->cancel.load()) break;
+        if (!r.ok()) {
+          lg::error("无法下载 " + r.spec + ": " + r.error);
+          ++s->resolveFail;
+          continue;
+        }
+        std::vector<std::string> n2;
+        if (!s->engine->addFile(std::move(r), &n2)) {
+          for (auto& n : n2) lg::warn(n);
+          ++s->resolveFail;
+        } else {
+          for (auto& n : n2) lg::info(n);
+        }
+      }
+      PostMessageW(g.hMain, WM_APP_FILES, 0, 0);
+    } else
+      // 老流程：没检测过（或检测后又改了写法）就按写法逐个解析
     for (auto& specRaw : s->specs) {
       if (s->cancel.load()) break;
       // 写法后面的 "#sha256" 只用来比对/校验，不参与站点解析
@@ -1115,9 +1165,10 @@ static void workerLoop(Session* s) {
   PostMessageW(g.hMain, WM_APP_DONE, (WPARAM)s->id, (LPARAM)rc);
 }
 
-// 启动一批新任务：每个任务一个独立会话，确定后立刻开始下载；已有任务继续跑
-static void addTask(const std::vector<std::string>& specs) {
-  if (specs.empty()) {
+// 真正建一个下载会话并起线程。preset 非空 = 用户已经“检测资源”并勾好了要下载的文件。
+// specs 只用于日志/记忆（last_models），没了也可以（preset 模式下可能没改写法）。
+static void startSession(std::vector<std::string> specs, std::vector<Resolved> preset) {
+  if (specs.empty() && preset.empty()) {
     lg::error("模型列表为空，未添加任务");
     if (g.exitWhenDone) PostMessageW(g.hMain, WM_CLOSE, 0, 0);
     return;
@@ -1138,7 +1189,7 @@ static void addTask(const std::vector<std::string>& specs) {
   u::makeDirs(g.st.outDir);
   lg::setLogFile(u::pathJoin(g.st.outDir, "download.log"));
   rememberDir(g.st.outDir);
-  g.st.lastModels = u::join(specs, "|");
+  if (!specs.empty()) g.st.lastModels = u::join(specs, "|");
   autoSaveSettings();
   g.savedOutDir = g.st.outDir;
 
@@ -1146,18 +1197,63 @@ static void addTask(const std::vector<std::string>& specs) {
   sp->id = g.nextSessionId++;
   sp->st = g.st;
   sp->revOverride = g.revOverride;
-  sp->specs = specs;
+  sp->specs = std::move(specs);
+  sp->preset = std::move(preset);
   sp->reg = std::make_unique<SiteRegistry>();
   sp->reg->configure(sp->st);
   sp->engine = std::make_unique<Engine>(sp->st, *sp->reg);
   sp->running = true;
-  lg::info("添加任务 #" + std::to_string(sp->id) + ": " + std::to_string(specs.size()) +
-           " 个输入, 目录 " + g.st.outDir);
+  lg::info("添加任务 #" + std::to_string(sp->id) + ": " + std::to_string(sp->specs.size()) +
+           " 个输入" + (sp->preset.empty() ? "" : "，已勾选 " + std::to_string(sp->preset.size()) + " 个文件") +
+           ", 目录 " + g.st.outDir);
   Session* raw = sp.get();
   g.sessions.push_back(std::move(sp));
   setRunningUi(true);
   syncFiles();
   raw->worker = std::thread(workerLoop, raw);
+}
+
+// 启动一批新任务：每个任务一个独立会话，确定后立刻开始下载；已有任务继续跑
+static void addTask(const std::vector<std::string>& specs) { startSession(specs, {}); }
+
+// 按“检测资源”里勾选的文件建会话：不再解析写法，日志里会写“按检测结果下载 N 个文件”
+static void addTaskPreset(const std::vector<std::string>& specs, std::vector<Resolved> files) {
+  startSession(specs, std::move(files));
+}
+
+// “检测资源”的后台线程：把写法解析成文件清单，不建会话、不下载。
+// 结果写进 ps->items/logs，done 置位后由界面（WM_APP_PROBE_DONE）填到列表框里给用户勾选。
+static void probeWorker(const std::shared_ptr<ProbeState>& ps, Settings st, std::vector<std::string> specs,
+                        std::string revOverride) {
+  SiteRegistry reg;
+  reg.configure(st);
+  Resolver rs(reg, st);
+  rs.revOverride = revOverride;
+  for (auto& specRaw : specs) {
+    if (ps->cancel.load()) return;
+    std::string userSha, spec = Engine::stripHashSpec(specRaw, &userSha);
+    std::vector<std::string> notes;
+    std::vector<Resolved> v = rs.resolve(spec, &ps->cancel, &notes);
+    for (auto& n : notes) ps->logs.push_back(n);
+    if (ps->cancel.load()) return;
+    if (v.empty()) {
+      ps->logs.push_back("未解析到文件: " + spec);
+      continue;
+    }
+    for (auto& r : v) {
+      if (!r.ok()) {
+        ps->logs.push_back("无法下载 " + spec + ": " + r.error);
+        continue;
+      }
+      if (!userSha.empty()) {
+        if (!r.sha256.empty() && u::lower(r.sha256) != u::lower(userSha))
+          ps->logs.push_back(r.fileName() + " 站点给的 sha256 与你写的不同，按你写的校验");
+        r.sha256 = userSha;
+      }
+      ps->items.push_back(std::move(r));
+    }
+  }
+  ps->done.store(true, std::memory_order_release);
 }
 
 // 断点还在（.part/.state）：在原会话上把 run() 再跑一遍，列表里的行不变，进度接着涨
@@ -1621,7 +1717,7 @@ static void placeAddTaskWindow() {
   MONITORINFO mi{};
   mi.cbSize = sizeof(mi);
   if (GetMonitorInfoW(MonitorFromWindow(g.hMain, MONITOR_DEFAULTTONEAREST), &mi)) wa = mi.rcWork;
-  int w = Sc(520), ht = Sc(300);
+  int w = Sc(720), ht = Sc(560);
   if (w > wa.right - wa.left - Sc(24)) w = wa.right - wa.left - Sc(24);
   if (ht > wa.bottom - wa.top - Sc(24)) ht = wa.bottom - wa.top - Sc(24);
   int x = rc.left + ((rc.right - rc.left) - w) / 2;
@@ -1633,22 +1729,171 @@ static void placeAddTaskWindow() {
   SetWindowPos(g.hTaskDlg, HWND_TOP, x, y, w, ht, SWP_NOACTIVATE);
 }
 
+// ---------------------------------------------------------------- 添加下载任务：检测资源
+
+// 列表里一行 = g_probe->items[lParam]；勾选用 ListView 的 checkbox（LVS_EX_CHECKBOXES），默认全勾
+static void probeUpdateStatus() {
+  if (!g.hTaskStatus) return;
+  int total = g.hTaskList ? ListView_GetItemCount(g.hTaskList) : 0;
+  int checked = 0;
+  for (int i = 0; i < total; ++i)
+    if (ListView_GetCheckState(g.hTaskList, i)) ++checked;
+  std::wstring t;
+  if (g_probe && !g_probe->done.load())
+    t = L"正在检测资源…（站点列表 API 有时要十几秒）";
+  else if (g_probe && !g_probe->error.empty())
+    t = W(g_probe->error);
+  else if (total > 0)
+    t = L"检测到 " + std::to_wstring(total) + L" 个文件，已勾选 " + std::to_wstring(checked) + L" 个";
+  else if (g_probe && g_probe->done.load())
+    t = L"没有检测到文件：检查写法 / 站点 / token；不检测也可以直接按写法下载";
+  else
+    t = L"先点“检测资源”看这次写法会下哪些文件（不检测就直接按写法下全部）";
+  SetWindowTextW(g.hTaskStatus, t.c_str());
+}
+
+static void probeFillList() {
+  if (!g.hTaskList) return;
+  ListView_DeleteAllItems(g.hTaskList);
+  if (!g_probe) return;
+  for (size_t i = 0; i < g_probe->items.size(); ++i) {
+    const Resolved& r = g_probe->items[i];
+    std::wstring name = W(r.repo.empty() ? r.path : (r.repo + "/" + r.path));
+    std::wstring size = r.size >= 0 ? F(u::fmtBytes((double)r.size)) : std::wstring(L"?");
+    std::wstring sha = r.sha256.empty() ? std::wstring(L"") : W(u::lower(r.sha256).substr(0, 8)) + L"…";
+    LVITEMW it{};
+    it.mask = LVIF_TEXT | LVIF_PARAM;
+    it.iItem = (int)i;
+    it.lParam = (LPARAM)i;  // g_probe->items 下标
+    it.pszText = (LPWSTR)name.c_str();
+    ListView_InsertItem(g.hTaskList, &it);
+    ListView_SetItemText(g.hTaskList, (int)i, 1, (LPWSTR)size.c_str());
+    ListView_SetItemText(g.hTaskList, (int)i, 2, (LPWSTR)sha.c_str());
+    ListView_SetCheckState(g.hTaskList, (int)i, TRUE);  // 默认全勾，用户取消掉不要的
+  }
+}
+
+// 当前勾选的文件（按列表顺序）
+static std::vector<Resolved> probeChecked() {
+  std::vector<Resolved> out;
+  if (!g.hTaskList || !g_probe) return out;
+  int n = ListView_GetItemCount(g.hTaskList);
+  for (int i = 0; i < n; ++i) {
+    if (!ListView_GetCheckState(g.hTaskList, i)) continue;
+    LVITEMW it{};
+    it.mask = LVIF_PARAM;
+    it.iItem = i;
+    if (!SendMessageW(g.hTaskList, LVM_GETITEM, 0, (LPARAM)&it)) continue;  // 这个 SDK 里没有 LVM_GETITEMDATA
+    int idx = (int)it.lParam;
+    if (idx >= 0 && (size_t)idx < g_probe->items.size()) out.push_back(g_probe->items[(size_t)idx]);
+  }
+  return out;
+}
+
+// 结果作废（第一次检测、写法改过、关对话框、点确定）：后台线程看 cancel 自己收摊
+static void probeDrop() {
+  if (g_probe) g_probe->cancel.store(true);
+  g_probe.reset();
+  g_probeFilled = false;
+  g_probeSpecs.clear();
+  if (g.hTaskList) ListView_DeleteAllItems(g.hTaskList);
+  if (g.hTaskProbe) EnableWindow(g.hTaskProbe, TRUE);
+  probeUpdateStatus();
+}
+
+// “检测资源”按钮：后台解析（不建会话、不下载），结果发 WM_APP_PROBE_DONE
+static void startProbe() {
+  if (!g.hTaskDlg) return;
+  if (g_probe && !g_probe->done.load()) return;  // 上一次还在跑
+  std::vector<std::string> specs = specsFromEdit(g.hTaskSpecs);
+  if (specs.empty()) {
+    MessageBoxW(g.hTaskDlg, L"请至少输入一个大模型名字（一行一个）", L"提示", MB_ICONINFORMATION);
+    SetFocus(g.hTaskSpecs);
+    return;
+  }
+  if (g.st.sitesCsv.empty()) {
+    MessageBoxW(g.hTaskDlg, L"没有勾选任何站点，先去“设置”里勾一个", L"提示", MB_ICONINFORMATION);
+    return;
+  }
+  if (!g.httpReady) {
+    if (!http::init(makeHttp(g.st))) {
+      lg::error("HTTP 初始化失败(WinHTTP)");
+      return;
+    }
+    g.httpReady = true;
+  }
+  // 检测的日志也要落在 download.log 里（日志文件平时是“开始任务”时才打开的，
+  // 只点检测、还没开始下载时那些行以前只进界面、不进文件）
+  u::makeDirs(g.st.outDir);
+  lg::setLogFile(u::pathJoin(g.st.outDir, "download.log"));
+  auto ps = std::make_shared<ProbeState>();
+  g_probe = ps;
+  g_probeFilled = false;
+  g_probeSpecs = windowText(g.hTaskSpecs);
+  if (g.hTaskList) ListView_DeleteAllItems(g.hTaskList);
+  EnableWindow(g.hTaskProbe, FALSE);
+  probeUpdateStatus();
+  lg::info("检测资源: " + std::to_string(specs.size()) + " 个写法…");
+  Settings st = g.st;
+  std::string rev = g.revOverride;
+  ProbeState* raw = ps.get();  // 只用来做身份比对（不 deref），见 WM_APP_PROBE_DONE
+  std::thread([ps, st, specs = std::move(specs), rev, raw]() mutable {
+    probeWorker(ps, st, std::move(specs), rev);
+    PostMessageW(g.hMain, WM_APP_PROBE_DONE, (WPARAM)raw, 0);
+  }).detach();
+}
+
+// 探测线程回来了：填列表、写日志（只处理还属于“当前这一轮”的结果）
+static void probeApply(ProbeState* which) {
+  if (g.hTaskProbe) EnableWindow(g.hTaskProbe, TRUE);
+  if (!g_probe || g_probe.get() != which) return;  // 已被关窗/重新检测作废
+  if (!g_probe->done.load()) return;
+  if (!g_probeFilled) {
+    g_probeFilled = true;
+    for (auto& l : g_probe->logs) {
+      if (l.rfind("未解析到文件", 0) == 0 || l.rfind("无法下载", 0) == 0) lg::warn(l);
+      else lg::info(l);
+    }
+    probeFillList();
+    lg::info("检测到 " + std::to_string(g_probe->items.size()) + " 个文件，勾选后点“确定并下载”");
+  }
+  probeUpdateStatus();
+}
+
 static void closeAddTask(bool commit) {
   if (!IsWindow(g.hTaskDlg)) return;
   if (commit) {
     std::vector<std::string> specs = specsFromEdit(g.hTaskSpecs);
-    if (specs.empty()) {
+    // 检测过、写法没改过 → 只下勾选的那些文件
+    bool fresh = g_probe && g_probe->done.load() && windowText(g.hTaskSpecs) == g_probeSpecs;
+    std::vector<Resolved> picked = fresh ? probeChecked() : std::vector<Resolved>();
+    if (fresh && picked.empty()) {
+      MessageBoxW(g.hTaskDlg,
+                  (L"检测到 " + std::to_wstring(g_probe->items.size()) +
+                   L" 个文件，但一个都没勾选。\n\n先勾上要下载的文件（或点“全选”）。")
+                      .c_str(),
+                  L"提示", MB_ICONINFORMATION);
+      return;
+    }
+    if (specs.empty() && picked.empty()) {
       MessageBoxW(g.hTaskDlg, L"请至少输入一个大模型名字（一行一个）", L"提示", MB_ICONINFORMATION);
       return;
     }
     SetWindowTextW(g.hTaskSpecs, L"");
+    probeDrop();
     ShowWindow(g.hTaskDlg, SW_HIDE);
     EnableWindow(g.hMain, TRUE);
     SetForegroundWindow(g.hMain);
-    addTask(specs);
+    if (!picked.empty()) {
+      lg::info("按勾选的 " + std::to_string(picked.size()) + " 个文件添加任务");
+      addTaskPreset(specs, std::move(picked));
+    } else {
+      addTask(specs);
+    }
     return;
   }
-  // 取消：保留输入内容，重新打开还能接着改
+  // 取消：保留输入内容，重新打开还能接着改；检测结果作废
+  probeDrop();
   ShowWindow(g.hTaskDlg, SW_HIDE);
   EnableWindow(g.hMain, TRUE);
   SetForegroundWindow(g.hMain);
@@ -1656,6 +1901,7 @@ static void closeAddTask(bool commit) {
 
 static void openAddTask() {
   if (!g.hTaskDlg) return;
+  probeDrop();  // 上次的结果别留在新开的对话框里
   placeAddTaskWindow();
   ShowWindow(g.hTaskDlg, SW_SHOW);
   EnableWindow(g.hMain, FALSE);
@@ -1664,39 +1910,85 @@ static void openAddTask() {
 }
 
 static void layoutAddTask(HWND h, int cw, int ch) {
-  (void)h;
-  int x = Sc(12), m = Sc(8), btnH = Sc(26), labelH = Sc(18);
+  int x = Sc(12), m = Sc(8), btnH = Sc(26), labelH = Sc(18), gap = Sc(4);
   MoveWindow(GetDlgItem(h, IDC_TASK_LABEL), x, m, cw - 2 * x, labelH, TRUE);
-  int top = m + labelH + Sc(4);
+  int top = m + labelH + gap;
+  int editH = Sc(84);
+  MoveWindow(g.hTaskSpecs, x, top, cw - 2 * x, editH, TRUE);
+  int probeY = top + editH + gap;
+  MoveWindow(g.hTaskProbe, x, probeY, Sc(104), btnH, TRUE);
+  MoveWindow(g.hTaskStatus, x + Sc(112), probeY + Sc(5), cw - 2 * x - Sc(112), labelH, TRUE);
+  int listTop = probeY + btnH + gap;
   int bottom = ch - btnH - m;
-  MoveWindow(g.hTaskSpecs, x, top, cw - 2 * x, bottom - top - m, TRUE);
-  MoveWindow(GetDlgItem(h, IDC_TASK_OK), cw - x - Sc(160), bottom, Sc(74), btnH, TRUE);
-  MoveWindow(GetDlgItem(h, IDC_TASK_CANCEL), cw - x - Sc(78), bottom, Sc(74), btnH, TRUE);
+  MoveWindow(g.hTaskList, x, listTop, cw - 2 * x, bottom - listTop - m, TRUE);
+  if (g.hTaskList) {
+    int w0 = cw - 2 * x - Sc(90) - Sc(96) - Sc(8);
+    if (w0 < Sc(120)) w0 = Sc(120);
+    ListView_SetColumnWidth(g.hTaskList, 0, w0);
+  }
+  MoveWindow(g.hTaskAll, x, bottom, Sc(78), btnH, TRUE);
+  MoveWindow(g.hTaskNone, x + Sc(84), bottom, Sc(78), btnH, TRUE);
+  MoveWindow(GetDlgItem(h, IDC_TASK_OK), cw - x - Sc(196), bottom, Sc(118), btnH, TRUE);
+  MoveWindow(GetDlgItem(h, IDC_TASK_CANCEL), cw - x - Sc(74), bottom, Sc(74), btnH, TRUE);
 }
 
 static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
       HWND lbl = nullptr;
-      mkStatic(h, &lbl, IDC_TASK_LABEL, L"模型名字（一行一个；要校验/跳过重复可在后面加 #sha256）");
+      mkStatic(h, &lbl, IDC_TASK_LABEL,
+               L"模型名字（一行一个：org/仓库、org/仓库/*.gguf、直接 URL 都行；#sha256 用于校验）");
       g.hTaskSpecs = mkEdit(h, IDC_TASK_SPECS, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
       SendMessageW(g.hTaskSpecs, EM_SETLIMITTEXT, (WPARAM)200000, 0);
       SendMessageW(g.hTaskSpecs, WM_SETFONT, (WPARAM)g.mono, TRUE);
+      g.hTaskProbe = mkButton(h, IDC_TASK_PROBE, L"检测资源", false);
+      mkStatic(h, &g.hTaskStatus, IDC_TASK_STATUS, L"");
+      g.hTaskList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS, 0, 0, 10,
+                                    10, h, (HMENU)(INT_PTR)IDC_TASK_LIST, GetModuleHandleW(nullptr), nullptr);
+      SendMessageW(g.hTaskList, WM_SETFONT, (WPARAM)g.font, TRUE);
+      ListView_SetExtendedListViewStyle(g.hTaskList,
+                                        LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES |
+                                            LVS_EX_DOUBLEBUFFER);
+      addCol(g.hTaskList, 0, L"文件", Sc(300));
+      addCol(g.hTaskList, 1, L"大小", Sc(90));
+      addCol(g.hTaskList, 2, L"sha256", Sc(90));
+      g.hTaskAll = mkButton(h, IDC_TASK_ALL, L"全选", false);
+      g.hTaskNone = mkButton(h, IDC_TASK_NONE, L"全不选", false);
       mkButton(h, IDC_TASK_OK, L"确定并下载", true);
       mkButton(h, IDC_TASK_CANCEL, L"取消", false);
       RECT rc{};
       GetClientRect(h, &rc);
       layoutAddTask(h, rc.right, rc.bottom);
+      probeUpdateStatus();
       return 0;
     }
     case WM_SIZE:
       layoutAddTask(h, LOWORD(lp), HIWORD(lp));
       return 0;
+    case WM_NOTIFY: {
+      NMHDR* nm = (NMHDR*)lp;
+      if (nm && nm->idFrom == IDC_TASK_LIST && nm->code == LVN_ITEMCHANGED) probeUpdateStatus();
+      return 0;
+    }
     case WM_COMMAND: {
       int id = LOWORD(wp);
-      if (HIWORD(wp) == BN_CLICKED) {
+      UINT code = HIWORD(wp);
+      if (code == BN_CLICKED) {
         if (id == IDC_TASK_OK) { closeAddTask(true); return 0; }
         if (id == IDC_TASK_CANCEL) { closeAddTask(false); return 0; }
+        if (id == IDC_TASK_PROBE) { startProbe(); return 0; }
+        if (id == IDC_TASK_ALL || id == IDC_TASK_NONE) {
+          int n = g.hTaskList ? ListView_GetItemCount(g.hTaskList) : 0;
+          for (int i = 0; i < n; ++i) ListView_SetCheckState(g.hTaskList, i, id == IDC_TASK_ALL);
+          probeUpdateStatus();
+          return 0;
+        }
+      }
+      // 写法改过：之前检测出来的清单就不作数了（否则勾选的和写法的对不上）
+      if (id == IDC_TASK_SPECS && code == EN_CHANGE && g_probe) {
+        if (windowText(g.hTaskSpecs) != g_probeSpecs) probeDrop();
+        return 0;
       }
       if (id == IDOK) {  // Enter：IsDialogMessage 会发 IDOK
         closeAddTask(true);
@@ -2077,6 +2369,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       // 否则会出现“下面那行已经在下载（1400 都亮了）、上面还写着状态见下方列表”
       syncFiles();
       updateSummaryLine();
+      return 0;
+    case WM_APP_PROBE_DONE:
+      // “检测资源”的后台解析跑完了（结果还属于当前这一轮才用）
+      probeApply((ProbeState*)wp);
       return 0;
     case WM_APP_DONE:
       onDone((uint64_t)wp, (int)lp);
