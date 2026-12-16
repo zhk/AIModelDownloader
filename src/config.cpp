@@ -118,6 +118,7 @@ bool Config::load(const std::string& iniPath) {
     else if (key == "tree_layout") st.treeLayout = toBool(val, st.treeLayout);
     else if (key == "recent_dirs") st.recentDirs = splitPipe(val);
     else if (key == "last_models") st.lastModels = val;
+    else if (key == "language" || key == "lang") st.language = val;
     else if (u::startsWith(key, "site.") && key.size() > 5) {
       // site.<站点id> = 下载 URL 模板；site.<站点id>.tree = 文件列表 API；.search = 搜索 API
       std::string rest = key.substr(5);
@@ -184,6 +185,9 @@ static std::string serialize(const Settings& st) {
   str("last_models", st.lastModels);
   t += "\n# 界面：>0 表示到时间自动停止（可续传）\n";
   num("max_time_sec", st.maxTimeSec);
+  t += "# 界面语言：auto = 跟随系统；zh-CN = 中文；en-US = English\n";
+  t += "# （exe 同目录的 lang\\<代号>.ini 可以覆盖界面词条，也可以当第三门语言用）\n";
+  str("language", st.language);
   t += "\n# 目录下载时的文件过滤（逗号分隔的通配符），留空 = 模型权重+配置全部下载\n";
   str("include", st.includeGlob);
   t += "\n# 自定义站点：site.<站点名> = 下载地址模板，占位符 {repo} {rev} {path}\n";

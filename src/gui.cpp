@@ -17,6 +17,7 @@
 #include "config.h"
 #include "download.h"
 #include "http.h"
+#include "i18n.h"
 #include "log.h"
 #include "sites.h"
 #include "util.h"
@@ -102,6 +103,9 @@ enum {
   // 右键菜单命令号（已“取消”的行）：重新开始 / 清除（不再是控件，编号仍然追加在末尾）
   IDC_RESTART_FILE,  // 1511 重新开始：清空断点、按原解析结果从零重下
   IDC_CLEAR_FILE,    // 1512 清除：只把这一行从任务列表里移掉
+  // 设置窗口的界面语言（追加在末尾；别插队，test-gui.ps1 里有 ID 映射）
+  IDC_LANG,      // 1513 语言下拉框
+  IDC_LBL_LANG,  // 1514 语言标签
 };
 
 enum {
@@ -164,7 +168,7 @@ struct App {
   HWND hTaskDlg = nullptr, hTaskSpecs = nullptr;
   // “检测资源”：解析出来的资源列表（带勾选）、状态行、检测按钮、全选/全不选
   HWND hTaskList = nullptr, hTaskStatus = nullptr, hTaskProbe = nullptr;
-  HWND hTaskAll = nullptr, hTaskNone = nullptr;
+  HWND hTaskAll = nullptr, hTaskNone = nullptr, hTaskLabel = nullptr;
   // 文件列表标题行右侧的两个按钮：1400 会按选中行切换“停止”/“继续”（不再单独放“继续”按钮）
   HWND hStopFile = nullptr, hCancelFile = nullptr;
   std::wstring stopBtnText;  // 1400 上次的文字，避免每帧 SetWindowText
@@ -195,6 +199,7 @@ struct App {
   HWND hLblOut = nullptr, hLblThreads = nullptr, hLblChunk = nullptr;
   HWND hLblMaxTime = nullptr, hLblFilter = nullptr, hLblToken = nullptr;
   HWND hLblSite = nullptr, hLblFiles = nullptr, hLblLog = nullptr;
+  HWND hLblLang = nullptr, hLang = nullptr;  // 设置窗口：界面语言（IDC_LBL_LANG / IDC_LANG）
   HWND hOpt[5] = {};
   std::vector<HWND> siteChk;
   std::vector<std::string> siteIds;
@@ -243,6 +248,9 @@ struct CliOver {
   std::string sha256;    // --sha256：只对“只解析出一个文件”的写法生效
   std::string logPath;   // --log：日志文件路径（默认 <下载目录>\download.log）
   std::string repo, file;  // --repo / --file：等价于把 repo/file 当成一个写法
+  std::string lang;       // --lang：界面语言（auto / zh-CN / en-US）
+  std::string dumpLang;   // --dump-lang DIR：把词条表导出成 DIR\zh-CN.ini、DIR\en-US.ini
+  bool dumpLangSet = false;
   int threads = 0, chunkMB = 0, maxTimeSec = 0;
   bool tree = false, force = false, noResume = false, noVerify = false, noHashSkip = false;
   bool help = false, initCfg = false, listOnly = false, infoOnly = false;
@@ -261,6 +269,7 @@ static void closeSettings(bool commit);
 static void layoutSettings(HWND h, int cw, int ch);
 static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 static void openAddTask();
+static void retranslate();  // 切换界面语言：按当前语言重写所有控件/菜单/列名
 static size_t totalFileCount();
 static SnapFile snapAt(size_t idx, size_t maxChunks);
 static Session* locateFile(size_t idx, size_t* local);
@@ -272,6 +281,13 @@ static void openOutDir(const std::string& selectPath);
 static int Sc(int v) { return (int)(v * g.scale + 0.5f); }
 static std::wstring W(const std::string& s) { return u::utf8ToWide(s); }
 static std::string A(const std::wstring& s) { return u::wideToUtf8(s); }
+
+// 界面文案都走这里：key 见 src\i18n.cpp 的词条表，Trf 顺带替换 {0} {1} 占位符。
+// 切换语言时 i18n::setLanguage() 会清空重建词条表，所以每次都要重新取（别把指针存起来）。
+static const wchar_t* Tr(const char* key) { return i18n::w(key).c_str(); }
+static std::wstring Trf(const char* key, std::vector<std::wstring> args) {
+  return i18n::format(key, std::move(args));
+}
 
 static std::wstring editTextW(HWND h) {
   if (!h) return std::wstring();
@@ -392,6 +408,32 @@ static void addCol(HWND list, int i, const wchar_t* name, int w) {
   ListView_InsertColumn(list, i, &c);
 }
 
+static void setColText(HWND list, int i, const wchar_t* name) {
+  LVCOLUMNW c{};
+  c.mask = LVCF_TEXT;
+  c.pszText = (LPWSTR)name;
+  ListView_SetColumn(list, i, &c);
+}
+
+// 左侧文件列表 / 分块列表的列名：建表时 insert=true 插入，切换语言时 insert=false 只改文字
+static void fileCols(HWND lv, bool insert) {
+  const char* keys[] = {"col.file", "col.status", "col.pct", "col.speed", "col.eta", "col.chunks"};
+  int w[] = {146, 78, 64, 84, 56, 56};  // 状态列要放得下“正在解析…”/“完成+校验”
+  for (int i = 0; i < 6; ++i) {
+    if (insert) addCol(lv, i, Tr(keys[i]), w[i]);
+    else setColText(lv, i, Tr(keys[i]));
+  }
+}
+
+static void chunkCols(HWND lv, bool insert) {
+  const char* keys[] = {"ccol.chunk", "col.status", "col.pct", "ccol.done", "ccol.size", "ccol.site", "ccol.err"};
+  int w[] = {44, 52, 56, 70, 70, 104, 160};
+  for (int i = 0; i < 7; ++i) {
+    if (insert) addCol(lv, i, Tr(keys[i]), w[i]);
+    else setColText(lv, i, Tr(keys[i]));
+  }
+}
+
 // ---------------------------------------------------------------- 站点勾选
 
 static void buildSiteChecks() {
@@ -407,7 +449,11 @@ static void buildSiteChecks() {
   for (auto& s : r.sites) {
     if (i > 30) break;
     g.siteIds.push_back(s.id);
-    HWND c = mkCheck(g.hSettings, IDC_SITE_BASE + i, W(s.label));
+    // 勾选框的显示名：内置站点先看词条表（site.<id>.label），自定义站点 / 漏翻的用注册表里的名字
+    std::string key = "site." + s.id + ".label";
+    std::wstring text = i18n::w(key.c_str());
+    if (text == W(key)) text = W(s.label);
+    HWND c = mkCheck(g.hSettings, IDC_SITE_BASE + i, text);
     SendMessageW(c, BM_SETCHECK, s.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     g.siteChk.push_back(c);
     ++i;
@@ -434,6 +480,39 @@ static void optSet(int id, bool v) {
     if (h && GetDlgCtrlID(h) == id) SendMessageW(h, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
+// 设置窗口的语言下拉框：第 0 项是“自动（跟随系统）”，其余是可用语言代号
+static std::vector<std::string> g_langChoices;  // 下拉框条目 -> settings 里的 language 值
+
+static void fillLangCombo() {
+  if (!g.hLang) return;
+  g_langChoices.clear();
+  g_langChoices.push_back("auto");
+  for (auto& c : i18n::languages()) g_langChoices.push_back(c);
+  SendMessageW(g.hLang, CB_RESETCONTENT, 0, 0);
+  for (size_t i = 0; i < g_langChoices.size(); ++i) {
+    std::wstring label = i == 0 ? std::wstring(Tr("lang.auto")) : W(i18n::displayName(g_langChoices[i]));
+    SendMessageW(g.hLang, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+  }
+  std::string want = u::trim(g.st.language);
+  int sel = 0;
+  if (!u::iequals(want, "auto") && !want.empty()) {
+    // ini 里写的代号找不到时按 normalize() 的结果选（例如写了 "zh" → 选“中文”）
+    std::string resolved = i18n::normalize(want);
+    for (size_t i = 1; i < g_langChoices.size(); ++i) {
+      if (u::iequals(g_langChoices[i], want)) { sel = (int)i; break; }
+      if (sel == 0 && u::iequals(g_langChoices[i], resolved)) sel = (int)i;
+    }
+  }
+  SendMessageW(g.hLang, CB_SETCURSEL, (WPARAM)sel, 0);
+}
+
+static std::string langFromCombo() {
+  if (!g.hLang) return g.st.language;
+  int i = (int)SendMessageW(g.hLang, CB_GETCURSEL, 0, 0);
+  if (i >= 0 && (size_t)i < g_langChoices.size()) return g_langChoices[(size_t)i];
+  return "auto";
+}
+
 static void applySettingsToControls() {
   setEdit(g.hOut, g.st.outDir);
   setEdit(g.hThreads, std::to_string(g.st.threads));
@@ -446,6 +525,7 @@ static void applySettingsToControls() {
   optSet(IDC_OPT_TREE, g.st.treeLayout);
   optSet(IDC_OPT_FORCE, g.st.force);
   optSet(IDC_OPT_HASHSKIP, g.st.hashSkip);
+  fillLangCombo();
   buildSiteChecks();
   if (g.hSettings) {
     RECT rc{};
@@ -467,6 +547,7 @@ static void readControlsToSettings() {
   g.st.treeLayout = optGet(IDC_OPT_TREE);
   g.st.force = optGet(IDC_OPT_FORCE);
   g.st.hashSkip = optGet(IDC_OPT_HASHSKIP);
+  if (g.hLang) g.st.language = langFromCombo();
   if (g.st.threads < 1) g.st.threads = 1;
   if (g.st.threads > 64) g.st.threads = 64;
   if (g.st.chunkMB < 1) g.st.chunkMB = 1;
@@ -578,9 +659,9 @@ static std::wstring taskLabel(const Session& s) {
 }
 
 static const wchar_t* pendingStatusText(const Session& s) {
-  if (s.running) return L"正在解析…";
-  if (s.lastRc == 130) return L"已取消";
-  return L"解析失败";
+  if (s.running) return Tr("pst.resolving");
+  if (s.lastRc == 130) return Tr("st.cancelled");
+  return Tr("pst.failed");
 }
 
 // 按会话顺序生成左侧列表的行：解析中的会话先占一行，紧接着是它自己的文件。
@@ -649,13 +730,13 @@ static void pumpLog() {
 }
 
 static const wchar_t* fileStatusText(const SnapFile& sf) {
-  if (sf.skipped) return L"跳过";
-  if (sf.canceled) return sf.discarded ? L"已取消" : L"已停止";
-  if (sf.failed) return L"失败";
-  if (sf.complete) return sf.shaOk ? L"完成+校验" : L"完成";
-  if (sf.hashing) return L"校验中";
-  if (sf.done > 0) return L"下载中";
-  return L"等待";
+  if (sf.skipped) return Tr("st.skipped");
+  if (sf.canceled) return sf.discarded ? Tr("st.cancelled") : Tr("st.stopped");
+  if (sf.failed) return Tr("st.failed");
+  if (sf.complete) return sf.shaOk ? Tr("st.doneOk") : Tr("st.done");
+  if (sf.hashing) return Tr("st.verifying");
+  if (sf.done > 0) return Tr("st.downloading");
+  return Tr("st.waiting");
 }
 
 // 列表刷新时只写“变了的单元格”：每 250ms 全量重写会让 Tab 页里的分块列表闪烁
@@ -818,13 +899,7 @@ static void rebuildTabs() {
     ti.lParam = (LPARAM)i;
     TabCtrl_InsertItem(g.hTabs, i, &ti);
     HWND lv = mkList(g.hMain, IDC_CHUNKS_BASE + i, g.mono);
-    addCol(lv, 0, L"分块", 44);
-    addCol(lv, 1, L"状态", 52);
-    addCol(lv, 2, L"进度", 56);
-    addCol(lv, 3, L"已下载", 70);
-    addCol(lv, 4, L"大小", 70);
-    addCol(lv, 5, L"站点", 104);
-    addCol(lv, 6, L"错误", 160);
+    chunkCols(lv, true);
     ShowWindow(lv, SW_HIDE);  // 只显示当前文件那一页，避免多个列表叠在一起
     g.chunkLists.push_back(lv);
     g.tabFiles.push_back(i);
@@ -883,7 +958,7 @@ static void syncChunks() {
     const SnapChunk& c = *visible[(size_t)r];
     wchar_t idx[24];
     swprintf(idx, 24, L"#%02d", c.index + 1);
-    const wchar_t* stt = c.state == 3 ? L"失败" : (c.state == 1 ? L"下载中" : L"等待");
+    const wchar_t* stt = c.state == 3 ? Tr("st.failed") : (c.state == 1 ? Tr("st.downloading") : Tr("st.waiting"));
     double f = c.size > 0 ? (double)c.done / (double)c.size : 0.0;
     changed += setCell(list, r, 0, idx, cache) ? 1 : 0;
     changed += setCell(list, r, 1, stt, cache) ? 1 : 0;
@@ -916,7 +991,7 @@ static void updateFileButtons() {
   }
   if (g.hStopFile) {
     EnableWindow(g.hStopFile, (canStop || canResume) ? TRUE : FALSE);
-    std::wstring t = canResume ? L"继续" : L"停止";
+    std::wstring t = canResume ? i18n::w("main.resume") : i18n::w("main.stop");
     if (t != g.stopBtnText) {
       g.stopBtnText = t;
       SetWindowTextW(g.hStopFile, t.c_str());
@@ -998,8 +1073,8 @@ static void syncFiles() {
     if (g.rows[i].file < 0) {
       // 解析占位行：文件列写这次的写法，状态列写 正在解析… / 解析失败 / 已取消
       Session* s = (size_t)g.rows[i].sess < g.sessions.size() ? g.sessions[(size_t)g.rows[i].sess].get() : nullptr;
-      cells[0] = s ? taskLabel(*s) : L"(任务)";
-      cells[1] = s ? pendingStatusText(*s) : L"正在解析…";
+      cells[0] = s ? taskLabel(*s) : std::wstring(Tr("pst.task"));
+      cells[1] = s ? pendingStatusText(*s) : Tr("pst.resolving");
       cells[2] = L"";
       cells[3] = L"--";
       cells[4] = L"--";
@@ -1048,8 +1123,7 @@ static void updateSummaryLine() {
     // 整体信息那一行不放“正在解析…”：中途也能添加任务，这一行留给已在下载的任务，
     // 解析状态显示在左侧列表里属于该任务自己的那一行（见 syncFiles 的占位行）
     int pending = pendingSessionCount();
-    stat = pending > 0 ? L"已添加 " + std::to_wstring(pending) + L" 个任务，状态见下方列表"
-                       : std::wstring(L"尚未添加模型");
+    stat = pending > 0 ? Trf("main.pending", {std::to_wstring(pending)}) : std::wstring(Tr("main.idle"));
     g.summaryStopped = 0;
     g.summaryDiscarded = discardedFileCount();
   } else {
@@ -1067,12 +1141,11 @@ static void updateSummaryLine() {
       }
     }
     // 只保留一行整体信息：速度 + 已完成/总大小 + 下载中/全部（进度条已移除）
-    stat = L"整体速度 " + F(u::fmtSpeed(speed)) + L"   " + F(u::fmtBytes((double)td)) + L" / " +
-           F(u::fmtBytes((double)ts)) + L"   下载中 " + std::to_wstring(downloading) + L" / 全部 " +
-           std::to_wstring(nFiles);
+    stat = Trf("main.summary", {F(u::fmtSpeed(speed)), F(u::fmtBytes((double)td)), F(u::fmtBytes((double)ts)),
+                                std::to_wstring(downloading), std::to_wstring(nFiles)});
     // “已停止 N”只数断点还在的文件：用过“取消”的（discarded）已经被从 stoppedFiles() 里排掉了
     int stopped = stoppedFileCount();
-    if (stopped > 0) stat += L"   已停止 " + std::to_wstring(stopped);
+    if (stopped > 0) stat += L"   " + Trf("main.stopped", {std::to_wstring(stopped)});
     g.summaryStopped = stopped;
     g.summaryDiscarded = discardedFileCount();
   }
@@ -1348,10 +1421,7 @@ static void resumeStoppedSessions() {
   if (started == 0 && requeued == 0 && pending == 0) {
     lg::warn("没有可继续的文件：要么还在下载中，要么都已经下完，要么断点已删除（需重新添加任务）");
     if (!g.exitWhenDone)
-      MessageBoxW(g.hMain,
-                  L"没有可继续的文件。\n\n还在下载中的任务不用继续；用过“取消”的文件断点已被删除，"
-                  L"需要重新“添加下载任务”。",
-                  L"继续下载", MB_OK | MB_ICONINFORMATION);
+      MessageBoxW(g.hMain, Tr("msg.resumeNone"), Tr("msg.resumeTitle"), MB_OK | MB_ICONINFORMATION);
     return;
   }
   if (started + requeued > 0)
@@ -1394,9 +1464,9 @@ static void stopSelectedFile(bool discard) {
   if (discard) {
     if (s->engine->fileDiscarded(local)) return;
     // 取消会删掉断点文件，先让用户确认（默认按钮在“否”上，误按回车不会丢进度）
-    std::wstring msg = L"取消下载会删除该文件的断点文件（.part / .state），已下载的进度将丢失。\n\n确定要取消 " +
-                       W(sf.name) + L" 吗？";
-    if (MessageBoxW(g.hMain, msg.c_str(), L"确认取消", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    std::wstring msg = Trf("msg.cancelText", {W(sf.name)});
+    if (MessageBoxW(g.hMain, msg.c_str(), Tr("msg.cancelTitle"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+      return;
   }
   if (!s->engine->requestStopFile(local, discard)) return;
   // 这一行刚记下过“等收尾完成后自动继续”，现在用户又要停/取消它：把那个意图丢掉
@@ -1524,19 +1594,14 @@ static void showFileMenu(int row) {
   bool canResume = canCancel && (sf.canceled || sf.failed);  // 已停止或失败，断点还在
   bool canStop = canCancel && !canResume;
   HMENU pm = CreatePopupMenu();
-  AppendMenuW(pm, MF_STRING | (canStop ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_STOP_FILE,
-              L"停止下载（保留断点）");
-  AppendMenuW(pm, MF_STRING | (canResume ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_RESUME,
-              L"继续下载（从断点接着传）");
-  AppendMenuW(pm, MF_STRING | (canCancel ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CANCEL_FILE,
-              L"取消下载（删除断点）");
+  AppendMenuW(pm, MF_STRING | (canStop ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_STOP_FILE, Tr("fm.stop"));
+  AppendMenuW(pm, MF_STRING | (canResume ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_RESUME, Tr("fm.resume"));
+  AppendMenuW(pm, MF_STRING | (canCancel ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CANCEL_FILE, Tr("fm.cancel"));
   // 已经“取消”（断点已删）的行：可以就地重新开始，或者只把这一行从列表里清掉
-  AppendMenuW(pm, MF_STRING | (discarded ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_RESTART_FILE,
-              L"重新开始（清空断点重下）");
-  AppendMenuW(pm, MF_STRING | (discarded ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CLEAR_FILE,
-              L"清除（从列表移除）");
+  AppendMenuW(pm, MF_STRING | (discarded ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_RESTART_FILE, Tr("fm.restart"));
+  AppendMenuW(pm, MF_STRING | (discarded ? MF_ENABLED : MF_GRAYED), (UINT_PTR)IDC_CLEAR_FILE, Tr("fm.clear"));
   AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(pm, MF_STRING, (UINT_PTR)IDM_OPEN_OUT, L"在资源管理器中定位");
+  AppendMenuW(pm, MF_STRING, (UINT_PTR)IDM_OPEN_OUT, Tr("fm.locate"));
   POINT pt{};
   GetCursorPos(&pt);
   int cmd = (int)TrackPopupMenuEx(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g.hMain, nullptr);
@@ -1687,7 +1752,7 @@ static void browseFolder() {
   std::wstring cur = editTextW(g.hOut);
   BROWSEINFOW bi{};
   bi.hwndOwner = g.hMain;
-  bi.lpszTitle = L"选择下载目录";
+  bi.lpszTitle = Tr("msg.browseTitle");
   bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_STATUSTEXT;
   bi.lpfn = browseProc;
   bi.lParam = (LPARAM)(cur.empty() ? nullptr : cur.c_str());
@@ -1704,14 +1769,14 @@ static void browseFolder() {
 
 static void showRecentMenu() {
   if (g.st.recentDirs.empty()) {
-    MessageBoxW(g.hMain, L"还没有记录过下载目录：用“浏览…”选一次就会自动记住", L"提示", MB_ICONINFORMATION);
+    MessageBoxW(g.hMain, Tr("msg.noRecent"), Tr("msg.hint"), MB_ICONINFORMATION);
     return;
   }
   HMENU pm = CreatePopupMenu();
   for (size_t i = 0; i < g.st.recentDirs.size(); ++i)
     AppendMenuW(pm, MF_STRING, (UINT_PTR)(IDM_RECENT_BASE + (int)i), W(g.st.recentDirs[i]).c_str());
   AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(pm, MF_STRING, IDM_CLEAR_RECENT, L"清除最近记录");
+  AppendMenuW(pm, MF_STRING, IDM_CLEAR_RECENT, Tr("menu.clearRecent"));
   RECT r{};
   GetWindowRect(g.hRecent, &r);
   int cmd = (int)TrackPopupMenuEx(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.bottom, g.hMain,
@@ -1757,7 +1822,7 @@ static void saveConfig() {
     lg::info("已保存配置: " + p);
   } else {
     lg::error("保存配置失败: " + p);
-    MessageBoxW(g.hMain, L"保存配置失败", L"提示", MB_ICONWARNING);
+    MessageBoxW(g.hMain, Tr("msg.saveFailed"), Tr("msg.hint"), MB_ICONWARNING);
   }
 }
 
@@ -1787,7 +1852,7 @@ static void placeSettingsWindow() {
 
 static void openSettings() {
   if (anyRunning()) {
-    MessageBoxW(g.hMain, L"下载进行中不能修改设置，请等当前任务结束。", L"提示", MB_ICONINFORMATION);
+    MessageBoxW(g.hMain, Tr("msg.busy"), Tr("msg.hint"), MB_ICONINFORMATION);
     return;
   }
   if (!g.hSettings) return;
@@ -1803,8 +1868,11 @@ static void openSettings() {
 static void closeSettings(bool commit) {
   if (!IsWindow(g.hSettings)) return;
   if (commit) {
+    std::string langBefore = i18n::language();
     autoSaveUi();
     g.settingsBackup = g.st;
+    // 语言换了就立刻重写界面（不用重启）；没换就不动，省得列表重建
+    if (i18n::normalize(g.st.language) != langBefore) retranslate();
   } else {
     g.st = g.settingsBackup;
     applySettingsToControls();
@@ -1847,15 +1915,15 @@ static void probeUpdateStatus() {
     if (ListView_GetCheckState(g.hTaskList, i)) ++checked;
   std::wstring t;
   if (g_probe && !g_probe->done.load())
-    t = L"正在检测资源…（站点列表 API 有时要十几秒）";
+    t = Tr("probe.running");
   else if (g_probe && !g_probe->error.empty())
     t = W(g_probe->error);
   else if (total > 0)
-    t = L"检测到 " + std::to_wstring(total) + L" 个文件，已勾选 " + std::to_wstring(checked) + L" 个";
+    t = Trf("probe.count", {std::to_wstring(total), std::to_wstring(checked)});
   else if (g_probe && g_probe->done.load())
-    t = L"没有检测到文件：检查写法 / 站点 / token；不检测也可以直接按写法下载";
+    t = Tr("probe.empty");
   else
-    t = L"先点“检测资源”看这次写法会下哪些文件（不检测就直接按写法下全部）";
+    t = Tr("probe.idle");
   SetWindowTextW(g.hTaskStatus, t.c_str());
 }
 
@@ -1914,12 +1982,12 @@ static void startProbe() {
   if (g_probe && !g_probe->done.load()) return;  // 上一次还在跑
   std::vector<std::string> specs = specsFromEdit(g.hTaskSpecs);
   if (specs.empty()) {
-    MessageBoxW(g.hTaskDlg, L"请至少输入一个大模型名字（一行一个）", L"提示", MB_ICONINFORMATION);
+    MessageBoxW(g.hTaskDlg, Tr("msg.noSpec"), Tr("msg.hint"), MB_ICONINFORMATION);
     SetFocus(g.hTaskSpecs);
     return;
   }
   if (g.st.sitesCsv.empty()) {
-    MessageBoxW(g.hTaskDlg, L"没有勾选任何站点，先去“设置”里勾一个", L"提示", MB_ICONINFORMATION);
+    MessageBoxW(g.hTaskDlg, Tr("msg.noSite"), Tr("msg.hint"), MB_ICONINFORMATION);
     return;
   }
   if (!g.httpReady) {
@@ -1975,15 +2043,12 @@ static void closeAddTask(bool commit) {
     bool fresh = g_probe && g_probe->done.load() && windowText(g.hTaskSpecs) == g_probeSpecs;
     std::vector<Resolved> picked = fresh ? probeChecked() : std::vector<Resolved>();
     if (fresh && picked.empty()) {
-      MessageBoxW(g.hTaskDlg,
-                  (L"检测到 " + std::to_wstring(g_probe->items.size()) +
-                   L" 个文件，但一个都没勾选。\n\n先勾上要下载的文件（或点“全选”）。")
-                      .c_str(),
-                  L"提示", MB_ICONINFORMATION);
+      std::wstring msg = Trf("msg.noPick", {std::to_wstring(g_probe->items.size())});
+      MessageBoxW(g.hTaskDlg, msg.c_str(), Tr("msg.hint"), MB_ICONINFORMATION);
       return;
     }
     if (specs.empty() && picked.empty()) {
-      MessageBoxW(g.hTaskDlg, L"请至少输入一个大模型名字（一行一个）", L"提示", MB_ICONINFORMATION);
+      MessageBoxW(g.hTaskDlg, Tr("msg.noSpec"), Tr("msg.hint"), MB_ICONINFORMATION);
       return;
     }
     SetWindowTextW(g.hTaskSpecs, L"");
@@ -2042,13 +2107,11 @@ static void layoutAddTask(HWND h, int cw, int ch) {
 static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
-      HWND lbl = nullptr;
-      mkStatic(h, &lbl, IDC_TASK_LABEL,
-               L"模型名字（一行一个：org/仓库、org/仓库/*.gguf、直接 URL 都行；#sha256 用于校验）");
+      mkStatic(h, &g.hTaskLabel, IDC_TASK_LABEL, Tr("task.label"));
       g.hTaskSpecs = mkEdit(h, IDC_TASK_SPECS, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN);
       SendMessageW(g.hTaskSpecs, EM_SETLIMITTEXT, (WPARAM)200000, 0);
       SendMessageW(g.hTaskSpecs, WM_SETFONT, (WPARAM)g.mono, TRUE);
-      g.hTaskProbe = mkButton(h, IDC_TASK_PROBE, L"检测资源", false);
+      g.hTaskProbe = mkButton(h, IDC_TASK_PROBE, Tr("probe.button"), false);
       mkStatic(h, &g.hTaskStatus, IDC_TASK_STATUS, L"");
       g.hTaskList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS, 0, 0, 10,
@@ -2057,13 +2120,13 @@ static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       ListView_SetExtendedListViewStyle(g.hTaskList,
                                         LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES |
                                             LVS_EX_DOUBLEBUFFER);
-      addCol(g.hTaskList, 0, L"文件", Sc(300));
-      addCol(g.hTaskList, 1, L"大小", Sc(90));
+      addCol(g.hTaskList, 0, Tr("col.file"), Sc(300));
+      addCol(g.hTaskList, 1, Tr("ccol.size"), Sc(90));
       addCol(g.hTaskList, 2, L"sha256", Sc(90));
-      g.hTaskAll = mkButton(h, IDC_TASK_ALL, L"全选", false);
-      g.hTaskNone = mkButton(h, IDC_TASK_NONE, L"全不选", false);
-      mkButton(h, IDC_TASK_OK, L"确定并下载", true);
-      mkButton(h, IDC_TASK_CANCEL, L"取消", false);
+      g.hTaskAll = mkButton(h, IDC_TASK_ALL, Tr("probe.all"), false);
+      g.hTaskNone = mkButton(h, IDC_TASK_NONE, Tr("probe.none"), false);
+      mkButton(h, IDC_TASK_OK, Tr("probe.ok"), true);
+      mkButton(h, IDC_TASK_CANCEL, Tr("main.cancel"), false);
       RECT rc{};
       GetClientRect(h, &rc);
       layoutAddTask(h, rc.right, rc.bottom);
@@ -2119,26 +2182,32 @@ static LRESULT CALLBACK AddTaskProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
-      mkStatic(h, &g.hLblThreads, IDC_LBL_THREADS, L"线程数");
+      mkStatic(h, &g.hLblThreads, IDC_LBL_THREADS, Tr("set.threads"));
       g.hThreads = mkEdit(h, IDC_THREADS, 0);
-      mkStatic(h, &g.hLblChunk, IDC_LBL_CHUNK, L"分块MB");
+      mkStatic(h, &g.hLblChunk, IDC_LBL_CHUNK, Tr("set.chunk"));
       g.hChunk = mkEdit(h, IDC_CHUNK, 0);
-      mkStatic(h, &g.hLblMaxTime, IDC_LBL_MAXTIME, L"停止秒");
+      mkStatic(h, &g.hLblMaxTime, IDC_LBL_MAXTIME, Tr("set.maxtime"));
       g.hMaxTime = mkEdit(h, IDC_MAXTIME, 0);
-      mkStatic(h, &g.hLblFilter, IDC_LBL_FILTER, L"文件过滤");
+      mkStatic(h, &g.hLblFilter, IDC_LBL_FILTER, Tr("set.filter"));
       g.hFilter = mkEdit(h, IDC_FILTER, 0);
-      mkStatic(h, &g.hLblToken, IDC_LBL_TOKEN, L"HF token");
+      mkStatic(h, &g.hLblToken, IDC_LBL_TOKEN, Tr("set.token"));
       g.hToken = mkEdit(h, IDC_TOKEN, ES_PASSWORD);
-      mkStatic(h, &g.hLblSite, IDC_LBL_SITE, L"站点:");
-      g.hOpt[0] = mkCheck(h, IDC_OPT_RESUME, L"断点续传");
-      g.hOpt[1] = mkCheck(h, IDC_OPT_VERIFY, L"sha256 校验");
-      g.hOpt[2] = mkCheck(h, IDC_OPT_TREE, L"按仓库建子目录");
-      g.hOpt[3] = mkCheck(h, IDC_OPT_FORCE, L"覆盖已存在文件");
-      g.hOpt[4] = mkCheck(h, IDC_OPT_HASHSKIP, L"sha256 台账跳过重复");
-      g.hSave = mkButton(h, IDC_SAVE, L"保存设置", false);
-      g.hLoad = mkButton(h, IDC_LOAD, L"载入设置", false);
-      mkButton(h, IDC_SETTINGS_OK, L"确定", true);
-      mkButton(h, IDC_SETTINGS_CANCEL, L"取消", false);
+      mkStatic(h, &g.hLblLang, IDC_LBL_LANG, Tr("set.lang"));
+      // 语言下拉框（1503）：条目在 fillLangCombo() 里按可用语言填
+      g.hLang = CreateWindowExW(0, WC_COMBOBOXW, L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, 0, 10, 10,
+                                h, (HMENU)(INT_PTR)IDC_LANG, GetModuleHandleW(nullptr), nullptr);
+      SendMessageW(g.hLang, WM_SETFONT, (WPARAM)g.font, TRUE);
+      mkStatic(h, &g.hLblSite, IDC_LBL_SITE, Tr("set.sites"));
+      g.hOpt[0] = mkCheck(h, IDC_OPT_RESUME, Tr("set.resume"));
+      g.hOpt[1] = mkCheck(h, IDC_OPT_VERIFY, Tr("set.verify"));
+      g.hOpt[2] = mkCheck(h, IDC_OPT_TREE, Tr("set.tree"));
+      g.hOpt[3] = mkCheck(h, IDC_OPT_FORCE, Tr("set.force"));
+      g.hOpt[4] = mkCheck(h, IDC_OPT_HASHSKIP, Tr("set.hashskip"));
+      g.hSave = mkButton(h, IDC_SAVE, Tr("set.save"), false);
+      g.hLoad = mkButton(h, IDC_LOAD, Tr("set.load"), false);
+      mkButton(h, IDC_SETTINGS_OK, Tr("set.ok"), true);
+      mkButton(h, IDC_SETTINGS_CANCEL, Tr("main.cancel"), false);
       RECT rc{};
       GetClientRect(h, &rc);
       layoutSettings(h, rc.right, rc.bottom);
@@ -2267,18 +2336,26 @@ static void layoutSettings(HWND h, int cw, int ch) {
   int colW = (cw - 2 * x - m) / 2;
   int y = m;
 
-  HWND lbls[] = {g.hLblThreads, g.hLblChunk, g.hLblMaxTime, g.hLblFilter, g.hLblToken};
-  HWND edits[] = {g.hThreads, g.hChunk, g.hMaxTime, g.hFilter, g.hToken};
-  int lws[] = {Sc(48), Sc(54), Sc(60), Sc(60), Sc(56)};
-  int ews[] = {Sc(60), Sc(60), Sc(60), Sc(150), Sc(200)};
-  for (int i = 0; i < 5; ++i) {
+  HWND lbls[] = {g.hLblThreads, g.hLblChunk, g.hLblMaxTime, g.hLblFilter, g.hLblToken, g.hLblLang};
+  HWND edits[] = {g.hThreads, g.hChunk, g.hMaxTime, g.hFilter, g.hToken, g.hLang};
+  int ews[] = {Sc(60), Sc(60), Sc(60), Sc(150), Sc(200), Sc(130)};
+  // 标签宽度按文字量算（英文比中文长），整列统一对齐，不然换语言就会把标签截掉
+  int labW = Sc(44);
+  for (HWND l : lbls) {
+    if (!l) continue;
+    int t = textWidth(l, windowText(l)) + Sc(8);
+    if (t > labW) labW = t;
+  }
+  if (labW > Sc(110)) labW = Sc(110);
+  for (int i = 0; i < 6; ++i) {
     int cx = x + (i % 2) * (colW + m);
     int cy = y + (i / 2) * (rowH + m);
-    MoveWindow(lbls[i], cx, cy + Sc(3), lws[i], labelH, TRUE);
+    MoveWindow(lbls[i], cx, cy + Sc(3), labW, labelH, TRUE);
     int w = ews[i];
-    if (cx + lws[i] + Sc(4) + w > cw - x) w = cw - x - cx - lws[i] - Sc(4);
+    if (cx + labW + Sc(4) + w > cw - x) w = cw - x - cx - labW - Sc(4);
     if (w < Sc(40)) w = Sc(40);
-    MoveWindow(edits[i], cx + lws[i] + Sc(4), cy, w, editH, TRUE);
+    // 最后一个是下拉框：高度给足才放得下展开的列表（折叠时只占 editH）
+    MoveWindow(edits[i], cx + labW + Sc(4), cy, w, i == 5 ? Sc(180) : editH, TRUE);
   }
   y += 3 * (rowH + m);
 
@@ -2316,6 +2393,99 @@ static void layoutSettings(HWND h, int cw, int ch) {
 
 // ---------------------------------------------------------------- 窗口过程
 
+// 菜单栏：建一次，切换语言时整条重建（命令号不变，WM_COMMAND 不用改）
+static void buildMainMenu(HWND h) {
+  HMENU bar = CreateMenu();
+  HMENU m1 = CreatePopupMenu();
+  AppendMenuW(m1, MF_STRING, IDM_OPEN_DIR, Tr("menu.openDir"));
+  AppendMenuW(m1, MF_STRING, (UINT_PTR)IDC_RECENT, Tr("menu.recent"));
+  AppendMenuW(m1, MF_STRING, IDM_OPEN_OUT, Tr("menu.openOut"));
+  AppendMenuW(m1, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m1, MF_STRING, IDM_SETTINGS, Tr("menu.settings"));
+  AppendMenuW(m1, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m1, MF_STRING, IDM_EXIT, Tr("menu.exit"));
+  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m1, Tr("menu.file"));
+  HMENU m2 = CreatePopupMenu();
+  AppendMenuW(m2, MF_STRING, IDM_ADD_TASK, Tr("menu.addTask"));
+  AppendMenuW(m2, MF_STRING, IDM_RESUME, Tr("menu.resume"));
+  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m2, Tr("menu.download"));
+  HMENU m3 = CreatePopupMenu();
+  AppendMenuW(m3, MF_STRING, IDM_CLEARLOG, Tr("menu.clearLog"));
+  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m3, Tr("menu.view"));
+  HMENU m4 = CreatePopupMenu();
+  AppendMenuW(m4, MF_STRING, IDM_ABOUT, Tr("menu.about"));
+  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m4, Tr("menu.help"));
+  HMENU old = GetMenu(h);
+  SetMenu(h, bar);
+  DrawMenuBar(h);
+  if (old) DestroyMenu(old);  // 先挂新的再删旧的：窗口不会短暂没有菜单
+}
+
+// 切换语言：把已经建出来的控件、列名、菜单、标题全部按当前语言重写一遍。
+// 不碰输入框内容（下载目录/线程数那些是用户填的），也不重建窗口，所以选中行/滚动位置都还在。
+static void retranslate() {
+  i18n::setLanguage(i18n::normalize(g.st.language));
+  if (g.hMain) {
+    SetWindowTextW(g.hMain, Tr("app.title"));
+    buildMainMenu(g.hMain);
+    SetWindowTextW(g.hLblOut, Tr("main.outdir"));
+    SetWindowTextW(g.hBrowse, Tr("main.browse"));
+    SetWindowTextW(g.hOpenOut, Tr("main.openout"));
+    SetWindowTextW(g.hRecent, Tr("main.recent"));
+    SetWindowTextW(g.hAddTask, Tr("main.addtask"));
+    SetWindowTextW(g.hCancelFile, Tr("main.cancel"));
+    SetWindowTextW(g.hLblLog, Tr("main.log"));
+    fileCols(g.hFiles, false);
+    for (HWND lv : g.chunkLists) chunkCols(lv, false);
+    // 下面这些是按语言算出来的文本，清掉缓存让它们下一拍重写
+    g.stopBtnText.clear();
+    g.summaryText.clear();
+    g.fileCache.clear();
+    g.rowsPrev.clear();                    // 行结构“变了”：强制重建左侧列表（顺便把 selFile 选中恢复）
+    g.fileFrac.assign(g.fileFrac.size(), -1.0f);
+    g.fileKind.assign(g.fileKind.size(), -1);
+  }
+  if (g.hSettings) {
+    SetWindowTextW(g.hSettings, Tr("win.settings"));
+    SetWindowTextW(g.hLblThreads, Tr("set.threads"));
+    SetWindowTextW(g.hLblChunk, Tr("set.chunk"));
+    SetWindowTextW(g.hLblMaxTime, Tr("set.maxtime"));
+    SetWindowTextW(g.hLblFilter, Tr("set.filter"));
+    SetWindowTextW(g.hLblToken, Tr("set.token"));
+    SetWindowTextW(g.hLblLang, Tr("set.lang"));
+    SetWindowTextW(g.hLblSite, Tr("set.sites"));
+    const char* optKeys[] = {"set.resume", "set.verify", "set.tree", "set.force", "set.hashskip"};
+    for (int i = 0; i < 5; ++i)
+      if (g.hOpt[i]) SetWindowTextW(g.hOpt[i], Tr(optKeys[i]));
+    SetWindowTextW(g.hSave, Tr("set.save"));
+    SetWindowTextW(g.hLoad, Tr("set.load"));
+    SetWindowTextW(GetDlgItem(g.hSettings, IDC_SETTINGS_OK), Tr("set.ok"));
+    SetWindowTextW(GetDlgItem(g.hSettings, IDC_SETTINGS_CANCEL), Tr("main.cancel"));
+    fillLangCombo();  // 下拉框里“自动（跟随系统）/中文/English”这些条目也要跟着换
+    buildSiteChecks();  // 站点勾选框的显示名（内置站点在词条表里有翻译）
+    RECT rc{};
+    GetClientRect(g.hSettings, &rc);
+    layoutSettings(g.hSettings, rc.right, rc.bottom);
+  }
+  if (g.hTaskDlg) {
+    SetWindowTextW(g.hTaskDlg, Tr("win.task"));
+    SetWindowTextW(g.hTaskLabel, Tr("task.label"));
+    SetWindowTextW(g.hTaskProbe, Tr("probe.button"));
+    SetWindowTextW(g.hTaskAll, Tr("probe.all"));
+    SetWindowTextW(g.hTaskNone, Tr("probe.none"));
+    SetWindowTextW(GetDlgItem(g.hTaskDlg, IDC_TASK_OK), Tr("probe.ok"));
+    SetWindowTextW(GetDlgItem(g.hTaskDlg, IDC_TASK_CANCEL), Tr("main.cancel"));
+    setColText(g.hTaskList, 0, Tr("col.file"));
+    setColText(g.hTaskList, 1, Tr("ccol.size"));
+    probeUpdateStatus();
+  }
+  if (g.hMain) {
+    updateFileButtons();
+    refreshProgress();
+    InvalidateRect(g.hMain, nullptr, TRUE);
+  }
+}
+
 static void onCreate(HWND h) {
   g.hMain = h;
   g.font = guiFont();
@@ -2323,42 +2493,38 @@ static void onCreate(HWND h) {
   updateDpiScale();
 
   // 独立设置窗口：拥有者为主窗口，平时隐藏，由“文件 → 设置…”打开
-  g.hSettings = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"AmdlSettingsWindowClass", L"设置",
-                                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                                CW_USEDEFAULT, Sc(620), Sc(290), h, nullptr, GetModuleHandleW(nullptr), nullptr);
+  g.hSettings = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"AmdlSettingsWindowClass",
+                                Tr("win.settings"), WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                                CW_USEDEFAULT, CW_USEDEFAULT, Sc(620), Sc(290), h, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
   // 添加下载任务对话框：拥有者为主窗口，平时隐藏，点按钮弹出
   g.hTaskDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"AmdlAddTaskWindowClass",
-                               L"添加下载任务", WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                               Tr("win.task"), WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                                CW_USEDEFAULT, CW_USEDEFAULT, Sc(520), Sc(300), h, nullptr,
                                GetModuleHandleW(nullptr), nullptr);
 
-  mkStatic(h, &g.hLblOut, IDC_LBL_OUT, L"下载目录");
+  mkStatic(h, &g.hLblOut, IDC_LBL_OUT, Tr("main.outdir"));
   g.hOut = mkEdit(h, IDC_OUT, 0);
-  g.hBrowse = mkButton(h, IDC_BROWSE, L"浏览…", false);
-  g.hOpenOut = mkButton(h, IDC_OPENOUT, L"打开目录", false);
-  g.hRecent = mkButton(h, IDC_RECENT, L"最近…", false);
+  g.hBrowse = mkButton(h, IDC_BROWSE, Tr("main.browse"), false);
+  g.hOpenOut = mkButton(h, IDC_OPENOUT, Tr("main.openout"), false);
+  g.hRecent = mkButton(h, IDC_RECENT, Tr("main.recent"), false);
 
-  g.hAddTask = mkButton(h, IDC_ADD_TASK, L"+ 添加下载任务", true);
+  g.hAddTask = mkButton(h, IDC_ADD_TASK, Tr("main.addtask"), true);
 
-  mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, L"尚未添加模型");
+  mkStatic(h, &g.hLblFiles, IDC_LBL_FILES, Tr("main.idle"));
   // 1400 会随选中行切换文字：正在下的显示“停止”，已停止/失败的显示“继续”
-  g.hStopFile = mkButton(h, IDC_STOP_FILE, L"停止", false);
-  g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, L"取消", false);
+  g.hStopFile = mkButton(h, IDC_STOP_FILE, Tr("main.stop"), false);
+  g.hCancelFile = mkButton(h, IDC_CANCEL_FILE, Tr("main.cancel"), false);
   EnableWindow(g.hStopFile, FALSE);
   EnableWindow(g.hCancelFile, FALSE);
   g.hFiles = mkList(h, IDC_FILES, g.mono);
-  addCol(g.hFiles, kColName, L"文件", 146);
-  addCol(g.hFiles, kColStatus, L"状态", 78);  // “正在解析…”/“完成+校验”要放得下
-  addCol(g.hFiles, kColPct, L"进度", 64);  // 自绘：一条铺满单元格的彩色进度条（见 onFileListDraw）
-  addCol(g.hFiles, kColSpeed, L"速度", 84);
-  addCol(g.hFiles, kColEta, L"剩余", 56);
-  addCol(g.hFiles, kColChunks, L"分块", 56);
+  fileCols(g.hFiles, true);
 
   g.hTabs = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP, 0, 0,
                             10, 10, h, (HMENU)(INT_PTR)IDC_TABS, GetModuleHandleW(nullptr), nullptr);
   SendMessageW(g.hTabs, WM_SETFONT, (WPARAM)g.font, TRUE);
 
-  mkStatic(h, &g.hLblLog, IDC_LBL_LOG, L"日志");
+  mkStatic(h, &g.hLblLog, IDC_LBL_LOG, Tr("main.log"));
   g.hLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL, 0,
                            0, 10, 10, h, (HMENU)(INT_PTR)IDC_LOG, GetModuleHandleW(nullptr), nullptr);
@@ -2366,27 +2532,7 @@ static void onCreate(HWND h) {
   // 普通多行 EDIT 有 64KB 上限，这里取 3 万字并在超长时裁剪开头
   SendMessageW(g.hLog, EM_SETLIMITTEXT, (WPARAM)32000, 0);
 
-  HMENU bar = CreateMenu();
-  HMENU m1 = CreatePopupMenu();
-  AppendMenuW(m1, MF_STRING, IDM_OPEN_DIR, L"选择下载目录…");
-  AppendMenuW(m1, MF_STRING, (UINT_PTR)IDC_RECENT, L"最近下载目录…");
-  AppendMenuW(m1, MF_STRING, IDM_OPEN_OUT, L"打开下载目录");
-  AppendMenuW(m1, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m1, MF_STRING, IDM_SETTINGS, L"设置…");
-  AppendMenuW(m1, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m1, MF_STRING, IDM_EXIT, L"退出");
-  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m1, L"文件");
-  HMENU m2 = CreatePopupMenu();
-  AppendMenuW(m2, MF_STRING, IDM_ADD_TASK, L"添加下载任务…");
-  AppendMenuW(m2, MF_STRING, IDM_RESUME, L"继续已停止/失败的任务");
-  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m2, L"下载");
-  HMENU m3 = CreatePopupMenu();
-  AppendMenuW(m3, MF_STRING, IDM_CLEARLOG, L"清空日志显示");
-  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m3, L"视图");
-  HMENU m4 = CreatePopupMenu();
-  AppendMenuW(m4, MF_STRING, IDM_ABOUT, L"关于");
-  AppendMenuW(bar, MF_POPUP, (UINT_PTR)m4, L"帮助");
-  SetMenu(h, bar);
+  buildMainMenu(h);
 
   if (!g.configPath.empty()) {
     loadConfig(g.configPath);
@@ -2401,6 +2547,7 @@ static void onCreate(HWND h) {
   }
   applyCliOverrides();
   applySettingsToControls();
+  retranslate();  // 语言可能来自 settings.ini / --lang：把刚建好的控件按它重写一遍
   if (!g.specs.empty()) {
     // 命令行给了模型：预填到“添加下载任务”对话框，点确定即开始（--autostart 则启动后直接开始）
     setEdit(g.hTaskSpecs, u::join(g.specs, "\r\n"));
@@ -2537,15 +2684,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_EXIT:
           PostMessageW(h, WM_CLOSE, 0, 0);
           break;
-        case IDM_ABOUT:
-          MessageBoxW(h,
-                      L"AI 模型多站点分块下载器（图形界面）  版本 " APP_VERSION L"\n"
-                      L"支持 HuggingFace / hf-mirror / 魔搭 ModelScope\n"
-                      L"多线程分块 · 多站点并行 · 断点续传 · sha256 校验\n"
-                      L"纯 Win32 + WinHTTP，无第三方库\n"
-                      L"MIT License  Copyright (c) 2026 Zhang Kun",
-                      L"关于", MB_ICONINFORMATION);
+        case IDM_ABOUT: {
+          std::wstring about = Trf("about.text", {std::wstring(APP_VERSION)});
+          MessageBoxW(h, about.c_str(), Tr("menu.about"), MB_ICONINFORMATION);
           break;
+        }
       }
       return 0;
     }
@@ -2626,6 +2769,7 @@ static void applyCliOverrides() {
   if (g_cli.noResume) g.st.resume = false;
   if (g_cli.noVerify) g.st.verifySha256 = false;
   if (g_cli.noHashSkip) g.st.hashSkip = false;
+  if (!g_cli.lang.empty()) g.st.language = g_cli.lang;
 }
 
 // amdlg.exe 是 /SUBSYSTEM:WINDOWS：从 cmd 启动时本来没有控制台，
@@ -2684,6 +2828,8 @@ static void usage() {
       "      --info           只探测文件与各站点情况（不开窗口）\n"
       "      --init           写出 settings.ini（当前设置，可被命令行选项覆盖）\n"
       "      --config PATH    使用指定配置文件\n"
+      "      --lang CODE      界面语言 auto/zh-CN/en-US（默认 auto = 跟随系统）\n"
+      "      --dump-lang DIR  把界面词条导出成 DIR\\zh-CN.ini、DIR\\en-US.ini（翻译用）\n"
       "  -h, --help           显示帮助\n\n"
       "示例:\n"
       "  amdlg.exe Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json -o E:\\models -t 12 -c 8\n"
@@ -2704,6 +2850,24 @@ static std::string repoFromSpec(const std::string& spec) {
 
 // --init / --list / --info：不开窗口，写完/打印完就退出
 static int runHeadless() {
+  // --dump-lang DIR：把内置词条表导出成 ini（安装包/翻译用），不读配置、不联网
+  if (g_cli.dumpLangSet) {
+    std::string dir = g_cli.dumpLang.empty() ? u::pathJoin(Config::exeDir(), "lang") : g_cli.dumpLang;
+    if (!u::makeDirs(dir)) {
+      printf("无法创建目录: %s\n", dir.c_str());
+      return 1;
+    }
+    for (const char* code : {"zh-CN", "en-US"}) {
+      std::string p = u::pathJoin(dir, std::string(code) + ".ini");
+      if (!u::writeFileAtomic(p, i18n::dump(code))) {
+        printf("写出词条失败: %s\n", p.c_str());
+        return 1;
+      }
+      printf("已写出词条: %s\n", p.c_str());
+    }
+    return 0;
+  }
+
   std::string path = g.configPath;
   if (path.empty()) {
     std::string d = Config::defaultPath();
@@ -2880,6 +3044,15 @@ static void parseCmdLine(const std::vector<std::string>& args) {
       if (!v.empty()) g_cli.maxTimeSec = atoi(v.c_str());
     } else if (a == "--init") {
       g_cli.initCfg = true;
+    } else if (a == "--lang") {
+      std::string v;
+      nxt(&v);
+      if (!v.empty()) g_cli.lang = v;
+    } else if (a == "--dump-lang") {
+      std::string v;
+      nxt(&v);
+      g_cli.dumpLangSet = true;
+      g_cli.dumpLang = v;  // 不给目录就导出到 <exe 同目录>\lang
     } else if (a == "--list") {
       g_cli.listOnly = true;
     } else if (a == "--info") {
@@ -2927,13 +3100,13 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
     fprintf(stderr, "%s\n", g_cli.error.c_str());
     return 2;
   }
-  if (g_cli.help || g_cli.initCfg || g_cli.listOnly || g_cli.infoOnly) {
+  if (g_cli.help || g_cli.initCfg || g_cli.listOnly || g_cli.infoOnly || g_cli.dumpLangSet) {
     ensureConsole();
     if (g_cli.help) {
       usage();
       return 0;
     }
-    return runHeadless();  // --init / --list / --info：不开窗口
+    return runHeadless();  // --init / --list / --info / --dump-lang：不开窗口
   }
 
   HMODULE mod = GetModuleHandleW(nullptr);
@@ -2981,7 +3154,11 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
     g.scale = s;
   }
 
-  HWND h = CreateWindowExW(0, wc.lpszClassName, L"AI 模型多站点分块下载器",
+  // 先把界面语言定下来（窗口标题在 WM_CREATE 之前就要用）：--lang 优先，否则跟随系统；
+  // 真正的语言还是以 settings.ini 里的 language 为准，onCreate 里 retranslate() 会再校正一次
+  i18n::setLanguage(g_cli.lang.empty() ? std::string("auto") : g_cli.lang);
+
+  HWND h = CreateWindowExW(0, wc.lpszClassName, i18n::w("app.title").c_str(),
                            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, Sc(1075),
                            Sc(740), nullptr, nullptr, mod, nullptr);
   if (!h) return 1;

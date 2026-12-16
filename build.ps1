@@ -23,7 +23,7 @@ if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDi
 
 function SrcPath([string]$name) { return '"' + (Join-Path $srcDir $name) + '"' }
 
-$core = @('config.cpp', 'download.cpp', 'http.cpp', 'json.cpp', 'log.cpp', 'sites.cpp', 'util.cpp')
+$core = @('config.cpp', 'download.cpp', 'http.cpp', 'i18n.cpp', 'json.cpp', 'log.cpp', 'sites.cpp', 'util.cpp')
 $guiSrc = $core + @('gui.cpp')
 
 $targets = @([pscustomobject]@{ Name = 'amdlg.exe'; Sources = $guiSrc })

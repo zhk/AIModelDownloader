@@ -29,6 +29,7 @@ AI 大模型文件下载工具：按模型文件名/仓库名，从 **HuggingFac
 | `docs/gui-screenshot.png` | GUI 主界面截图 |
 | `docs/gui-settings.png` | 独立设置窗口截图（参数 / 站点 / 选项） |
 | `docs/gui-multi.png` | 多文件下载时的主界面（左侧多行 + 右侧 Tab） |
+| `installer/setup.iss`、`make-installer.ps1` | 安装包（Inno Setup）：`.\make-installer.ps1` |
 
 ## 界面示例
 
@@ -141,6 +142,29 @@ last_models = Qwen/Qwen2.5-0.5B-Instruct|TheBloke/Llama-2-7B-Chat-GGUF
 - 只有当你在设置窗口里改过 HF token 并确认时才会写入 token；
   从环境变量 `HF_TOKEN` 读到的 token 不会被写进文件（想存进文件请在设置窗口点一次“保存设置”）
 
+### 界面语言（中文 / English / 自己再加一门）
+
+界面文案（窗口标题、菜单、按钮、列名、状态列、提示框、日志窗格的标题…）全部走一张词条表，
+内置中文与英文；默认 `language = auto` **跟随系统**（中文系统 → 中文界面，其它 → 英文界面）：
+
+- **设置窗口 → 语言**：`自动（跟随系统）` / `中文` / `English`，点 `确定` **立即生效，不用重启**
+  （会同时写回 `settings.ini` 的 `language = zh-CN / en-US / auto`）
+- 命令行 `--lang en-US` 可临时指定界面语言；`settings.ini` 里写 `language = zh-CN` 就固定中文
+- **改文案 / 加语言不用重新编译**：exe 同目录的 `lang\<代号>.ini`（UTF-8，可带 BOM）会逐条覆盖内置文案：
+
+  ```ini
+  [UI]
+  lang.name = 日本語
+  app.title = AI モデルダウンローダー
+  set.threads = スレッド数
+  ```
+
+  放一个 `lang\ja-JP.ini` 并在 `settings.ini` 里写 `language = ja-JP`，设置窗口的语言下拉框里就会多一项；
+  **文件里没写的词条回退成中文内置文案**（只翻译你要的那几条也能用）。删掉文件就用回内置文案。
+- 词条表在 `src\i18n.cpp`（唯一来源），安装包里的 `lang\zh-CN.ini` / `lang\en-US.ini` 是用
+  `build\amdlg.exe --dump-lang <目录>` 从表里导出的，不会和程序里的文案各写一套
+- 引擎/日志行与 `--help` / `--list` / `--info` 的控制台输出仍然是中文（界面语言不影响它们）
+
 ## 编译
 
 只需要 Visual Studio（MSVC）或 LLVM（clang++）+ Windows SDK：
@@ -166,7 +190,7 @@ last_models = Qwen/Qwen2.5-0.5B-Instruct|TheBloke/Llama-2-7B-Chat-GGUF
 手动编译（clang++；在“开发者命令提示符”里执行最省事）：
 
 ```
-clang++ -std=c++20 -O2 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -o build\amdlg.exe src\util.cpp src\json.cpp src\http.cpp src\log.cpp src\config.cpp src\sites.cpp src\download.cpp src\gui.cpp build\app.res -lwinhttp -lbcrypt -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -Xlinker /SUBSYSTEM:WINDOWS,6.00 -Xlinker /ENTRY:wWinMainCRTStartup
+clang++ -std=c++20 -O2 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -o build\amdlg.exe src\util.cpp src\json.cpp src\http.cpp src\log.cpp src\config.cpp src\sites.cpp src\download.cpp src\i18n.cpp src\gui.cpp build\app.res -lwinhttp -lbcrypt -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -Xlinker /SUBSYSTEM:WINDOWS,6.00 -Xlinker /ENTRY:wWinMainCRTStartup
 ```
 
 （`build\app.res` 由 `rc /fo build\app.res res\app.rc` 生成，可省略，省略后只是没有图标和版本信息。）
@@ -175,7 +199,7 @@ clang++ -std=c++20 -O2 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -o 
 
 ```
 cl /nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE ^
-   /Fe:build\amdlg.exe src\gui.cpp src\util.cpp src\json.cpp src\http.cpp src\log.cpp src\config.cpp src\sites.cpp src\download.cpp build\app.res ^
+   /Fe:build\amdlg.exe src\gui.cpp src\util.cpp src\json.cpp src\http.cpp src\log.cpp src\config.cpp src\sites.cpp src\download.cpp src\i18n.cpp build\app.res ^
    /link /SUBSYSTEM:WINDOWS,6.00 /ENTRY:wWinMainCRTStartup winhttp.lib bcrypt.lib comctl32.lib shell32.lib user32.lib gdi32.lib ole32.lib
 ```
 
@@ -199,9 +223,30 @@ cmake --build build_cmake --config Release
                                 # + 写法带 #sha256 时改名过的文件不重下
 .\test-gui.ps1 -ResolveRowTest  # 解析中的任务在左侧列表占一行（正在解析…），整体信息行不写解析状态
 .\test-gui.ps1 -ProbeTest       # 添加下载任务里“检测资源”：清单出来后可勾选，只下勾上的文件
+.\test-gui.ps1 -LangTest        # 英文界面（--lang en-US）文案，设置里切回中文立即生效
 ```
 
 脚本把下载物写到系统临时目录，退出码 `0` 表示全部用例通过。细节与基线见 `docs\TESTING.md`。
+
+### 安装包（Inno Setup）
+
+```powershell
+.\make-installer.ps1                 # 编译 + 打包，输出到 %TEMP%\opencode\amdl-installer
+.\make-installer.ps1 -SkipBuild      # 只打包（已经编译过）
+.\make-installer.ps1 -OutDir D:\rel  # 换输出目录
+```
+
+产物 `AIModelDownloader-Setup-<版本>-x64.exe`（版本号来自 `res\app.rc` 的 `FILEVERSION`）。
+安装包只装 `amdlg.exe` + `lang\zh-CN.ini` / `lang\en-US.ini` + `LICENSE.txt`：
+
+- `lang\*.ini` 是暂存目录里现跑 `amdlg.exe --dump-lang` 生成的（从 `src\i18n.cpp` 的词条表导出），
+  所以词条表与安装包里的文件不会各写一套；升级时**已存在的 `lang\*.ini` 不会被覆盖**（用户改过的翻译保留）
+- 按安装向导选的语言写一个最小 `settings.ini`（只有 `language = zh-CN` / `en-US` 一行），
+  让程序打开就是同一种语言；**已存在的 `settings.ini` 绝不改写**
+- 每用户安装（`PrivilegesRequired=lowest`，装到 `%LOCALAPPDATA%\Programs\AIModelDownloader`），
+  不需要管理员权限；卸载时会问要不要删 `settings.ini` / `download.log`（已下载的模型文件不动）
+- 安装/卸载前用窗口类名 `AmdlGuiWindowClass` 判断程序是否还在跑（标题会跟着语言变，不能拿标题判断）
+- 需要 Inno Setup 6.3+ / 7（本机 `C:\Program Files\Inno Setup 7`，`iscc.exe` 不在 PATH 时脚本会自己找）
 
 ## 命令行参数（`build\amdlg.exe`）
 
@@ -280,6 +325,8 @@ build\amdlg.exe Qwen/Qwen2.5-0.5B-Instruct/merges.txt --sha256 599bab54075088774
     --autostart      启动后直接开始下载命令行给的模型
     --exit-done      下载结束后自动退出（配合 --autostart，适合脚本）
     --list / --info  只列文件 / 只探测站点，不下载（不开窗口）
+    --lang CODE      界面语言 auto（默认，跟随系统）/ zh-CN / en-US
+    --dump-lang DIR  把界面词条导出成 DIR\zh-CN.ini、DIR\en-US.ini（做翻译/安装包用，不开窗口）
     --init           写出 settings.ini（含当前设置，命令行选项会先覆盖默认值）
 ```
 
@@ -296,7 +343,7 @@ GUI 版设置窗口里的“保存设置 / 载入设置”按钮读写同一个�
 
 关键项：`out_dir`、`threads`、`chunk_mb`、`sites`、`include`、`token`、
 `max_retries`、`connect_timeout_sec`、`read_timeout_sec`、`verify_sha256`、`resume`、`skip_existing`、`tree_layout`、
-`hash_skip`、`max_time_sec`、`proxy`、`system_proxy`、`verify_tls`、`user_agent`，
+`hash_skip`、`max_time_sec`、`language`、`proxy`、`system_proxy`、`verify_tls`、`user_agent`，
 以及自定义站点：
 
 ```ini

@@ -8,6 +8,7 @@ set(AMDL_CORE
   src/config.cpp
   src/download.cpp
   src/http.cpp
+  src/i18n.cpp
   src/json.cpp
   src/log.cpp
   src/sites.cpp

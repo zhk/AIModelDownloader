@@ -36,6 +36,9 @@ struct Settings {
   // 同样的内容不重复下载，换了名字也能靠硬链接/复制复用
   bool hashSkip = true;
 
+  // 界面语言：auto = 跟随系统；zh-CN / en-US = 指定；lang\<代号>.ini 存在时也可以是那个代号
+  std::string language = "auto";
+
   std::vector<std::string> recentDirs;  // 最近用过的下载目录（GUI 自动记录，用 | 分隔）
   std::string lastModels;               // 上次输入的模型（GUI 自动记录，用 | 分隔）
 

@@ -2,9 +2,43 @@
 
 格式参考 Keep a Changelog；版本号只在功能里程碑处递增。
 
-## [未发布]
+## [1.3.0] - 2026-12-16
 
 ### 新增
+
+- **界面多语言（中文 / English，可自己再加一门）**：所有界面文案（窗口标题、菜单、按钮、列表列名、状态列、
+  提示框、日志窗格标题…）统一走 `src\i18n.cpp` 里的一张 `{key, zh, en}` 词条表；界面代码里不再直接写中文字面量。
+  - `settings.ini` 新键 `language`：`auto`（默认，跟随系统：中文系统 → 中文，其它 → 英文）/ `zh-CN` / `en-US`；
+    也接受 `lang\ja-JP.ini` 这种“第三门语言”的代号。没写 / 写错 / 空值一律按 `auto` 处理。
+  - 设置窗口第 6 格新增 **语言下拉框**（`IDC_LANG`=1513、标签 `IDC_LBL_LANG`=1514）：`自动（跟随系统）` /
+    `中文` / `English`（有额外 `lang\*.ini` 时自动多出对应的条目），点 `确定` **立即重建界面文案，不用重启**，
+    并写回 `settings.ini`。设置窗口的左列标签宽度改成按文字量算（英文标签比中文长，固定宽度会截字）。
+  - **改文案 / 翻译不用重新编译**：exe 同目录 `lang\<代号>.ini`（UTF-8，可带 BOM，`key = value` 一行一条，
+    `\n` 表示换行）逐条覆盖内置文案；`lang.name` 是该语言在下拉框里的显示名；**文件里没写的 key 回退成内置中文**，
+    只翻几条也能用；删掉文件就用回内置。写错的 key 直接忽略（不会让界面冒出野字符串）。
+  - 新增无窗口模式 **`--dump-lang DIR`**：把词条表导出成 `DIR\zh-CN.ini` / `DIR\en-US.ini`（安装包与翻译的起点），
+    以及命令行 **`--lang CODE`** 临时指定界面语言（`--init` 时也会写进 ini）。
+  - 切换语言时 `retranslate()` 只改文字、不重建窗口：标题、菜单（整条重建，命令号不变）、按钮、勾选框、
+    `sysListView32` 列名、汇总行、状态列、`1400` 的 `停止/继续` 都会跟着换，选中行与滚动位置保留。
+  - 引擎 / `download.cpp` / `sites.cpp` 的日志行与 `--help` / `--list` / `--info` 的控制台输出**保持中文**
+    （界面语言不影响日志与脚本输出）。
+- **安装包**：新增 `installer\setup.iss` + `make-installer.ps1`（Inno Setup 6.3+ / 7），
+  `.\make-installer.ps1` 一条命令编译并产出 `AIModelDownloader-Setup-<版本>-x64.exe`：
+  - 版本号只有一处来源：`res\app.rc` 的 `FILEVERSION`（本次 1.3.0.0）。
+  - 只装 `amdlg.exe` + `lang\zh-CN.ini` / `lang\en-US.ini` + `LICENSE.txt`；那两份词条文件是打包时现跑
+    `amdlg.exe --dump-lang` 生成的，**不会和 `src\i18n.cpp` 里的表各写一套**；升级时已有 `lang\*.ini` 不覆盖。
+  - 每用户安装（`PrivilegesRequired=lowest`），不需要管理员；按向导语言写最小 `settings.ini`（只有 `language` 一行），
+    已存在的配置文件绝不改写；卸载时问要不要删 `settings.ini` / `download.log`。
+  - 安装 / 卸载前用窗口类名 `AmdlGuiWindowClass` 判断程序是否在跑（标题会跟着语言变）；
+    静默安装/卸载（`/VERYSILENT`）用 `SuppressibleMsgBox`，不会卡在模态框上。
+- `test-gui.ps1` 新增 `-LangTest`：`--dump-lang` 导出两份词条、`--init --lang en-US` 写出的 ini 里 `language = en-US`、
+  英文界面下主窗口标题 / 汇总行 / `1500` / `1003` / `1400`、任务对话框（标题 + `1506` / `1509` / `1503`）、
+  设置窗口（标题 + `1022` / `1514` / `1450`）都是英文，语言下拉框条目数 ≥ 3，在下拉框里选 `中文` + `确定` 后
+  主窗口标题 / 汇总行 / 按钮**立刻**变中文并写回 `language = zh-CN`。
+  另外 `New-TestIni` 一律钉住 `language = zh-CN`（脚本里的断言都按中文文案写），
+  设置窗 / 任务窗的查找改成**按窗口类名 + 进程号**（标题会跟着语言变，`$null` 当窗口名在 PowerShell 里会变成空串）。
+
+### 修复
 
 - **已取消的行右键多了 `重新开始` / `清除`**：状态列是 `已取消`（断点已删）的行，右键菜单多出两项，
   自动化脚本可以直接 `WM_COMMAND` 1511 / 1512 触发：

@@ -10,6 +10,7 @@
 | 编译器（任选其一） | Visual Studio 2019+（“使用 C++ 的桌面开发”工作负载）或 LLVM/clang 14+ | `build.ps1` 会先找 MSVC（vswhere 定位 `vcvars64.bat`），失败自动改用 `clang++` |
 | Windows SDK | 10.0.19041+ | 提供 `winhttp.lib`、`bcrypt.lib`、`comctl32.lib` 与 `rc.exe` |
 | CMake（可选） | ≥ 3.16 | 只用 CMake 时才需要 |
+| Inno Setup（可选） | 6.3+ / 7.x | 只在打安装包（`make-installer.ps1`）时需要 |
 | PowerShell | 5.1 或 7.x | 构建与自测脚本 |
 
 不需要：vcpkg、Python、Node、任何 GUI 框架、任何网络库（用系统 WinHTTP）。
@@ -60,7 +61,34 @@ cmake --build build_cmake --config Release    # 产物在 build_cmake\（amdlg.e
 
 找不到 `rc.exe` 时只会没有图标/版本信息，功能照常编译。
 
-## 5. 常见报错对照表
+版本号只有一处来源：`res\app.rc` 的 `FILEVERSION`（`1,3,0,0` → 安装包版本 `1.3.0`）。改版本时同步改
+`FILEVERSION` / `PRODUCTVERSION` 与 `FileVersion` / `ProductVersion` 字符串，以及 `CHANGELOG.md` 的版本标题。
+
+## 5. 安装包（Inno Setup）
+
+```powershell
+.\make-installer.ps1                 # 编译 + 打包 → %TEMP%\opencode\amdl-installer\AIModelDownloader-Setup-<版本>-x64.exe
+.\make-installer.ps1 -SkipBuild      # 只打包（exe 已经编译过）
+.\make-installer.ps1 -OutDir D:\rel  # 换输出目录
+```
+
+- 需要 Inno Setup **6.3+ / 7**（本机 `C:\Program Files\Inno Setup 7`；`iscc.exe` 不在 PATH 时脚本会去
+  `%ProgramFiles%` / `%ProgramFiles(x86)%` 下找 `Inno Setup*`）。中文向导需要 Inno 的 `Languages\ChineseSimplified.isl`
+  （Inno 7 自带；Inno 6 要自己从 Unofficial translations 下载放进去）
+- 暂存目录只放 `amdlg.exe` + `lang\zh-CN.ini` / `lang\en-US.ini`：那两份是**打包时现跑** `amdlg.exe --dump-lang`
+  从 `src\i18n.cpp` 的词条表导出的，所以改了文案不用另外维护 ini；`LICENSE` 由 `installer\setup.iss` 直接引用
+- 输出不要放进仓库（`build\installer` 也在 `.gitignore` 的 `build*/` 里，但默认仍写到 `%TEMP%`）
+- 静默验证安装/卸载（不留垃圾）：
+
+```powershell
+$s = "$env:TEMP\opencode\amdl-installer\AIModelDownloader-Setup-1.3.0-x64.exe"
+$d = "$env:TEMP\opencode\amdl-installed"
+Start-Process $s -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LANG=english',"/DIR=`"$d`""
+Get-Content "$d\settings.ini"     # 全新安装时只有一行 language = en-US
+Start-Process "$d\unins000.exe" -Wait -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+```
+
+## 6. 常见报错对照表
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
@@ -76,7 +104,7 @@ cmake --build build_cmake --config Release    # 产物在 build_cmake\（amdlg.e
 | 控制台输出中文乱码 | 代码页不是 UTF-8 | `--help/--init/--list/--info` 会自动切 65001；重定向到文件时按字节写入 |
 | 脚本里出现 `UnexpectedToken` | 命令行字符串里写了中文智能引号 | 改用普通引号；PowerShell 会把 “ ” 当定界符 |
 
-## 6. 拿到 exe 直接用
+## 7. 拿到 exe 直接用
 
 - 单个 exe 是静态 CRT（`/MT`），**不需要装 VC 运行库**；依赖系统 common controls v6（Win10/11 自带）
 - 拷走时把 `settings.ini`（exe 同目录）一起拷即可带走设置；不想带走就删掉，程序会退回默认值

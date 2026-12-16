@@ -14,6 +14,8 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
   `res\app.rc` 放图标与版本信息）。**没有控制台版了**（旧的 `amdl.exe` / `src/main.cpp` / `src/ui.cpp` 已删除）；
   `--init` / `--list` / `--info` / `--help` 由 `amdlg.exe` 在不开窗口的模式下处理（见 §3.4）。
 - 仅支持 Windows 10/11 + x64；没有 Linux/macOS 分支。
+- 界面支持**中文 / English**（`src\i18n.cpp` 词条表 + `lang\*.ini` 覆盖，可自己加第三门语言），
+  语言可在设置窗口切换、立即生效；安装包由 `make-installer.ps1` + `installer\setup.iss`（Inno Setup）生成。
 
 ## 1. 源码地图
 
@@ -26,12 +28,14 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
 | `src/config.{h,cpp}` | `Settings` 结构 + `settings.ini` 读写（`load()` / `toText()` / `sampleText()` / `saveTo()`） |
 | `src/sites.{h,cpp}` | 站点注册表：解析仓库/rev/路径 → 下载 URL；tree/search API；自定义站点（`site.*` 键） |
 | `src/download.{h,cpp}` | 下载引擎 `Engine`：分块调度、多站点轮转、断点续传（`.part` + `.state`）、sha256 校验与**本地台账跳过**（`sha256.txt` / `<名>.sha256.txt` / 硬链接复用）、`snapshot()`、可重入的 `run()` 与 `requeueStoppedFiles()` |
-| `src/gui.cpp` | GUI 入口 `wWinMain`、控件布局、下载线程、250ms 定时刷新、命令行解析与无窗口模式（`--init/--list/--info`） |
-| `res/app.rc`、`res/app.ico`、`res/resource.h` | 图标 + 版本信息；`IDI_APPICON = 101` |
+| `src/i18n.{h,cpp}` | 界面词条表（`{key, zh, en}`，唯一来源）+ `lang\<代号>.ini` 覆盖 + `detect/normalize/setLanguage/w/format/dump` |
+| `src/gui.cpp` | GUI 入口 `wWinMain`、控件布局、下载线程、250ms 定时刷新、`retranslate()`（切换语言）、命令行解析与无窗口模式（`--init/--list/--info/--dump-lang`） |
+| `res/app.rc`、`res/app.ico`、`res/resource.h` | 图标 + 版本信息；`IDI_APPICON = 101`；**安装包版本号也取自这里的 `FILEVERSION`** |
 | `tools/make-icon.ps1` | 程序化绘制图标（GDI+），生成 `res\app.ico` |
 | `build.ps1` | 主构建脚本（MSVC 优先，失败自动退回 clang++），自动 `rc` 资源 |
 | `CMakeLists.txt` | 同样产出 `amdlg` |
 | `test-gui.ps1` | 自动化自检脚本（GUI；`--init` 也由它生成测试配置） |
+| `make-installer.ps1`、`installer/setup.iss` | 安装包：编译 → `--dump-lang` 生成 `lang\*.ini` → Inno Setup 打包（输出默认 `%TEMP%\opencode\amdl-installer`） |
 | `docs/` | 截图与文档 |
 
 ## 2. 常用命令
@@ -42,8 +46,10 @@ Windows 原生 AI 大模型下载器：按 `org/仓库/文件`、`org/仓库`、
 .\tools\make-icon.ps1           # 重新生成 res\app.ico（改图标时）
 .\test-gui.ps1                  # GUI 回归（枚举控件、模拟点击、停止→续传→校验）
 .\test-gui.ps1 -InspectOnly     # 枚举主窗口 + 设置窗口控件（看 ID / 类名 / 文本）
+.\make-installer.ps1            # 编译 + 打安装包（Inno Setup；-SkipBuild 只打包，-OutDir 换输出）
 build\amdlg.exe --init -o D:\models -t 12   # 命令行写 settings.ini（不开窗口）
 build\amdlg.exe --list Qwen/Qwen2.5-0.5B-Instruct   # 只列文件，不下载
+build\amdlg.exe --dump-lang build\lang      # 从词条表导出 lang\zh-CN.ini / lang\en-US.ini
 ```
 
 CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config Release`。
@@ -95,10 +101,34 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 ### 3.4 GUI 相关
 
 - **控件 ID 是稳定的**：`test-gui.ps1` 里硬编码了 ID 映射（主窗 1001~1019、1100、1400~1402、1420+、1500；
-  设置窗 1005~1009、1013/1014、1200~1204、1300+、1450/1451；任务对话框 1501~1504、1506~1510；菜单 2001~（2011 设置、2012 添加任务、2013 继续）；
+  设置窗 1005~1009、1013/1014、1200~1204、1300+、1450/1451、1513/1514；任务对话框 1501~1504、1506~1510；菜单 2001~（2011 设置、2012 添加任务、2013 继续）；
   1470 已停用但编号保留，1505 也停用（原来的独立“继续”按钮，现在复用 1400）但编号保留、只当右键菜单命令号，
   1001/1010/1011/1012 是旧的模型框/开始/停止/清除，已移除但编号保留，1015/1016 是已移除的总进度条/状态栏）。
   新增控件请**追加到枚举末尾**，不要插队，否则测试脚本的映射全部错位。
+- **界面文案一律走 `src\i18n.cpp` 的词条表**，`gui.cpp` 里不要再写中文界面字面量（`L"..."`）：
+  取文案用 `Tr("key")`，带 `{0}` 占位符的用 `Trf("key", {…})`；返回的是 `std::map` 里的引用，
+  `i18n::setLanguage()` 会清空重建，所以**每次现取、别把指针存起来**（`g.stopBtnText`/`g.summaryText`
+  这类缓存要在 `retranslate()` 里清掉）。日志（`lg::`）与控制台输出**保持中文**，不要进词条表。
+  加一条文案 = 在 `kTable` 里加一行 `{key, zh, en}`；漏翻时界面会直接显示 key（`w()` 的兜底），
+  所以新增 key 一定把两种语言都写上。
+- **`retranslate()` 只改文字、不重建窗口**：标题、菜单（`buildMainMenu()` 整条重建，命令号不变，先挂新的再删旧的）、
+  statics、按钮、勾选框、`SysListView32` 列名（`fileCols/chunkCols` 的 `insert=false` 分支）、
+  设置窗标签宽度（`layoutSettings()` 按 `textWidth(windowText(lbl))` 现算，英文比中文长）、
+  站点勾选框（`buildSiteChecks()`，内置站点用 `site.<id>.label` 词条）、语言下拉框（`fillLangCombo()`）都要重写；
+  最后 `updateFileButtons()` + `refreshProgress()`。设置窗点 `确定` 时 `closeSettings()` 比较
+  `i18n::normalize(g.st.language)` 与当前 `i18n::language()`，变了才 `retranslate()`。
+  **`g.fileCache` / `g.rowsPrev` 也要清**（状态列文字变了，缓存会挡住重写；清 `rowsPrev` 会强制重建左侧列表）。
+- **语言来源**：`Settings::language`（`auto`/`zh-CN`/`en-US`/`lang\<代号>.ini` 的代号）→ `i18n::normalize()`
+  （`auto`/空/未知 → `detect()`：`GetUserDefaultUILanguage()` 低字节 `0x04` = 中文，否则英文；仍未命中 → `zh-CN`）。
+  窗口标题在 `WM_CREATE` 之前就要用，所以 `wWinMain` 先 `i18n::setLanguage(g_cli.lang.empty() ? "auto" : g_cli.lang)`，
+  真正的语言由 `onCreate` 末尾的 `retranslate()` 按 ini 再校正一次。
+- **`lang\*.ini` 不进仓库**：安装包与翻译用的那两份是 `amdlg.exe --dump-lang <目录>` 现导出的
+  （`dump()` 从同一张表生成），所以表改了安装包就跟着变，不会各写一套。覆盖文件只认表里已有的 key，
+  `lang.name` 是下拉框里的显示名；没写的 key 回退内置中文；删除文件即用回内置文案。
+- **`test-gui.ps1` 的断言按中文文案写**：`New-TestIni` 一律带 `--lang zh-CN` 把 ini 钉死，
+  否则在英文系统上跑会全部对不上。设置窗 / 任务窗的标题会跟语言变，**不能拿标题找窗口**，
+  用 `[W]::FindByClassFor(类名, 主窗句柄)`（按类名 + 进程号）；`FindWindowW(类名, $null)` 在 PowerShell 里
+  `$null` 会变成空串，找不到窗口。
 - **刷新不要“清空重建”**（会造成 Tab 页闪烁）：`syncChunks()` 先把已完成（`state==2`）的分块过滤掉，
   再按 **下载中 → 等待 → 失败** 排序（同状态内按分块号 `stable_sort`，行不会每帧乱跳），行数不变时用
   `setCell()` 只写文本变了的单元格，并把一帧内的写入包在 `WM_SETREDRAW FALSE/TRUE` + 一次 `RedrawWindow`
@@ -280,7 +310,13 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
 - **日志**：下载目录下的 `download.log`，与界面日志同源。
 - **`settings.ini`**：`amdlg.exe --init` 写出当前设置（不开窗口）；GUI 在下载目录/模型变化（含“添加下载任务”开始下载）、
   关窗时自动写回，参数/站点/选项在设置窗口点 `确定` 或 `保存设置` 时写回（`--config` 指定过就写那个文件，否则写 exe 同目录）。
-  列表型键用 `|` 分隔：`recent_dirs`、`last_models`。
+  列表型键用 `|` 分隔：`recent_dirs`、`last_models`。界面语言是 `language` 键（`auto` / `zh-CN` / `en-US` / 自定义代号，
+  也接受别名 `lang`）；安装包在全新安装时只写这一行，让程序打开就是安装向导选的语言。
+- **安装包**：`.\make-installer.ps1`（Inno Setup 6.3+ / 7，本机 `C:\Program Files\Inno Setup 7`）。
+  版本号唯一来源是 `res\app.rc` 的 `FILEVERSION`；暂存目录只放 `amdlg.exe` + `--dump-lang` 现生成的两份 `lang\*.ini`，
+  输出默认 `%TEMP%\opencode\amdl-installer`（**不要放进仓库**）。`installer\setup.iss` 里
+  `AppId` 固定不能改（升级/卸载靠它识别）；安装/卸载用窗口类名 `AmdlGuiWindowClass` 判断程序是否在跑，
+  静默模式下的提示一律用 `SuppressibleMsgBox`（普通 `MsgBox` 会把 `/VERYSILENT` 卡死等输入）。
 - **测试用的临时目录**：一律放系统临时目录（例如 `%TEMP%\opencode\amdl-*`），**不要把下载物、日志、exe 写进仓库**。
   `.gitignore` 已忽略 `build*/`、`*.exe`、`settings.ini`、`*.log`、`models/`、`downloads/`。
 - **许可**：MIT（`LICENSE`，Copyright (c) 2026 Zhang Kun）。`res\app.rc` 里的 `LegalCopyright` 要与之一致；
@@ -313,17 +349,24 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   换动作/换文字时，文字变化写进缓存字段（`g.stopBtnText`）再 `SetWindowTextW`，别每帧重设。
 - 左侧列表要加“不是文件”的行（例如解析占位行）：只改 `buildRows()` 的生成规则，行↔文件映射、`lParam`、
   `rowForFile()/fileAtRow()`、`rowsEqual()` 重建判定都已经在那儿，别再用“行号 == 文件序号”的假设。
+- 新界面文案：**只在 `src\i18n.cpp` 的 `kTable` 里加 `{key, zh, en}`**（两种语言都要写），
+  界面代码用 `Tr("key")` / `Trf("key", {…})` 取；新建控件后记得把它的文字也加进 `retranslate()`，
+  否则切到英文时那一处还是旧语言。
+- 新语言（翻译）：复制 `build\amdlg.exe --dump-lang` 导出的 `en-US.ini` 改成 `lang\xx-XX.ini`，
+  `lang.name` 写显示名，`settings.ini` 里 `language = xx-XX`；**不用改代码、不用重新编译**，
+  目录里多出的每个 `lang\*.ini` 都会自动出现在设置窗口的下拉框里。
 
 ## 6. 完成定义（改完代码必须做的事）
 
 1. `.\build.ps1` 编译成功（尽量也过一遍 `-Clang` 与 CMake）。
-2. `.\test-gui.ps1 -PerFileTest -StopCancelTest -RestartCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest` 通过
+2. `.\test-gui.ps1 -PerFileTest -StopCancelTest -RestartCancelTest -MultiTabTest -ResumeTest -HashSkipTest -ResolveRowTest -ProbeTest -LangTest` 通过
    （GUI 用例含：停止退出码 130 → 续传 → sha256 正确；停止保留断点、取消删除断点（脚本会自动点“确认取消”框的【是】）；
    `-StopCancelTest` 验证**已经停止的行也能“取消”**（进程还活着时断点就消失、1400/1401 灰显、汇总行的 `已停止 N` 减掉）；
    `-RestartCancelTest` 验证已取消的行右键 `重新开始`（.part 重新出现、1400 回到 `停止`）与 `清除`（文件行消失）；
    多文件左侧行数与右侧 Tab 页数一致；停止后 1400 按钮文字变 `继续`、点一下在同一行上接着下、断点还在、
    可以反复停止-继续；写法带 `#sha256` 时改名过的本地文件不再重下；`-ResolveRowTest` 验证解析期间左侧有
-   “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1；`-ProbeTest` 验证对话框里的“检测资源 + 勾选下载”）。
+   “正在解析”占位行、汇总行不出现“正在解析”、解析失败退出码 1；`-ProbeTest` 验证对话框里的“检测资源 + 勾选下载”；
+   `-LangTest` 验证英文界面文案（主窗/任务对话框/设置窗）+ 设置里切回中文立即生效并写回 ini）。
    418MB 大文件的中断续传由 `-ResumeTest` / 主流程（`--max-time`）覆盖，网络极快时脚本会自动把 `--max-time`
    压到 1 秒制造中断。
    `test-gui.ps1` 现在把每项检查记进 `Check`，末尾打印 `=== 结果汇总 ===`（`共 N 项检查，M 项不符合期望`），
@@ -331,8 +374,11 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
    主界面的“下载中”采样窗口给到 44 秒并在 `1400` 亮起 + 分块列表有条目后**立刻**去点停止
    （站点列表 API 偶尔要十几秒才解析出来，采样窗口太短会误判成“没有可停止的文件”，实测踩过）。
 3. 改了行为就更新 `README.md`（用法/选项表）与 `CHANGELOG.md`；改了界面可更新 `docs\gui-screenshot.png`。
-4. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果），不要只说“应该可以”。
-5. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。
+4. 改了界面文案 / 版本号时顺手打一次安装包验证：`.\make-installer.ps1`（产物在 `%TEMP%\opencode\amdl-installer`，
+   **不要提交进仓库**），确认 `SETUP_OK` 与 `SHA256` 两行都有；版本号改动必须同时改 `res\app.rc` 的
+   `FILEVERSION`/`PRODUCTVERSION` 与两处字符串、`CHANGELOG.md` 的版本标题。
+5. 汇报时给出**实测数据**（退出码、sha256、文件大小、控件枚举结果、安装包大小），不要只说“应该可以”。
+6. 网络相关失败先区分：站点波动 / 需要 token / 代理，再改代码。
 
 ## 7. 已知限制（别当成 bug）
 
@@ -348,3 +394,7 @@ CMake：`cmake -S . -B build_cmake` 然后 `cmake --build build_cmake --config R
   硬链接要求同一卷，跨卷自动退回复制（会多占空间，日志里写“已复制本地同样的文件”）。
 - “继续”只能救断点还在的文件：用过 `取消` 的文件 `.part/.state` 已删，右键 `重新开始` 会按原解析结果从零重下
   （或 `清除` 把那一行移掉）；断点没了就救不回来，不是 bug。
+- 界面语言只影响界面文案：`download.log`、`--help` / `--list` / `--info` 的控制台输出仍是中文
+  （脚本/测试按中文输出写断言，不随界面语言变）。
+- 第三门语言（`lang\xx-XX.ini`）里**没写的词条回退成内置中文**（不是英文）：词条表的基准是中文，
+  只翻你要的那几条也能用；想完整翻译就照 `--dump-lang` 导出的模板逐条补。

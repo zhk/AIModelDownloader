@@ -9,6 +9,7 @@
 #       -StopCancelTest 已经停止（--max-time 到点）的文件也能“取消”：断点当场删掉、按钮变灰
 #       -RestartCancelTest 已取消的行可以右键“重新开始 / 清除”（WM_COMMAND 1511 / 1512 同一分支）
 #       -ProbeTest    添加下载任务里点“检测资源”先看清单，勾选后只下勾上的文件（全不选会被拦下）
+#       -LangTest     界面多语言：英文界面（--lang en-US）文案 / 设置里切回中文立即生效
 # 解析中的任务会在左侧模型列表里占一行（正在解析…），整体信息那一行不再显示解析状态
 param(
   [string]$Exe = '',
@@ -26,6 +27,7 @@ param(
   [switch]$MultiTabTest,
   [switch]$ResumeTest,
   [switch]$HashSkipTest,
+  [switch]$LangTest,
   [switch]$ResolveRowTest
 )
 $ErrorActionPreference = 'Stop'
@@ -48,6 +50,27 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLengthW(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string name);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  // 只按类名找顶层窗口：FindWindowW 的第二个参数在 PowerShell 里传 $null 会变成空串（找不到窗口），
+  // 而设置窗/任务窗的标题会跟着界面语言变，不能拿标题当条件。
+  // 给了 owner 就只在这个进程里找：同时跑着两个实例时不会抓到别人的窗口。
+  public static IntPtr FindByClassFor(string cls, IntPtr owner) {
+    uint want = 0;
+    if (owner != IntPtr.Zero) GetWindowThreadProcessId(owner, out want);
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, lp) => {
+      if (want != 0) {
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        if (pid != want) return true;
+      }
+      var sb = new StringBuilder(256);
+      GetClassNameW(h, sb, 256);
+      if (sb.ToString() == cls) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
@@ -159,7 +182,8 @@ $idMap = @{ 1001 = '模型输入框(已停用)'; 1002 = '下载目录'; 1003 = '
   1420 = '分块列表(第1页)'; 1450 = '设置-确定'; 1451 = '设置-取消';
   1500 = '添加下载任务'; 1501 = '任务对话框提示'; 1502 = '任务模型输入'; 1503 = '任务-确定并下载'; 1504 = '任务-取消';
   1506 = '任务-检测资源'; 1507 = '任务-检测状态'; 1508 = '任务-资源列表(带勾选)'; 1509 = '任务-全选'; 1510 = '任务-全不选';
-  1511 = '右键-重新开始(已取消的行)'; 1512 = '右键-清除(已取消的行)' }
+  1511 = '右键-重新开始(已取消的行)'; 1512 = '右键-清除(已取消的行)';
+  1513 = '设置-界面语言下拉框'; 1514 = '设置-语言标签' }
 # 1470 已停用（左侧列表“进度”列改成自绘：上百分比 + 下彩色条，没有控件可枚举）
 # 1505 已停用（不再单独放“继续”按钮，1400 会按选中行切成“继续”），编号保留，只作右键菜单命令号
 # 1005~1009 参数、1013 保存设置、1014 载入设置都在独立设置窗口里
@@ -168,18 +192,19 @@ $idmSettings = 2011
 $LVM_GETITEMCOUNT = 0x1004
 $PBM_GETPOS = 0x0400
 
-function Get-SettingsHwnd { return [W]::FindWindowW('AmdlSettingsWindowClass', '设置') }
-function Get-TaskHwnd { return [W]::FindWindowW('AmdlAddTaskWindowClass', '添加下载任务') }
-# 生成测试用的 settings.ini：amdlg.exe --init 写完就直接退出（不开窗口），必须 -Wait 等它落盘
+function Get-SettingsHwnd([IntPtr]$owner = [IntPtr]::Zero) { return [W]::FindByClassFor('AmdlSettingsWindowClass', $owner) }
+function Get-TaskHwnd([IntPtr]$owner = [IntPtr]::Zero) { return [W]::FindByClassFor('AmdlAddTaskWindowClass', $owner) }
+# 生成测试用的 settings.ini：amdlg.exe --init 写完就直接退出（不开窗口），必须 -Wait 等它落盘。
+# 一律钉住 language = zh-CN：脚本里的断言都是按中文文案写的，而界面的默认值是 auto（跟随系统）
 function New-TestIni([string]$ini, [string]$outDir, [int]$chunk, [int]$threads, [string]$sites) {
-  $a = @('--init', '--config', $ini, '-o', $outDir, '-c', "$chunk", '-t', "$threads", '-s', $sites)
+  $a = @('--init', '--config', $ini, '-o', $outDir, '-c', "$chunk", '-t', "$threads", '-s', $sites, '--lang', 'zh-CN')
   $p = Start-Process -FilePath $Exe -ArgumentList $a -PassThru -Wait
   if ($p.ExitCode -ne 0 -or -not (Test-Path $ini)) { Write-Host "!! --init 失败 (exit $($p.ExitCode)): $ini" }
 }
 function Open-Settings([IntPtr]$main) {
   [W]::Click($main, $idmSettings)
   Start-Sleep -Milliseconds 600
-  return Get-SettingsHwnd
+  return Get-SettingsHwnd $main
 }
 function Close-Settings([IntPtr]$sh, [bool]$commit) {
   if ($sh -eq [IntPtr]::Zero) { return }
@@ -210,7 +235,7 @@ if ($InspectOnly) {
   }
   [W]::Click($hwnd, 1500)
   Start-Sleep -Milliseconds 500
-  $th = Get-TaskHwnd
+  $th = Get-TaskHwnd $hwnd
   if ($th -eq [IntPtr]::Zero) { Write-Host '!! 添加下载任务对话框未打开' }
   else {
     Write-Host '--- 添加下载任务窗口子控件 ---'
@@ -231,6 +256,8 @@ if ($InspectOnly) {
 Remove-Item "$Tmp\*" -Force -Recurse -ErrorAction SilentlyContinue
 $cfg = Join-Path $Tmp 'gui-settings.ini'
 $spec = 'Xenova/bert-base-uncased/onnx/model.onnx'
+# 断言都按中文文案写：先生成一份 language = zh-CN 的配置（不然默认 auto 在本机可能是英文）
+New-TestIni $cfg $Tmp 4 8 'hf,hf-mirror,modelscope'
 
 Write-Host "=== 1) 启动界面（预填模型，不自动开始） ==="
 $p = Start-Process -FilePath $Exe -ArgumentList @($spec, '--out', $Tmp, '--config', $cfg, '-c', '4', '-t', '8', '--exit-done') -PassThru
@@ -288,7 +315,7 @@ if (Test-Path $cfg) {
 Write-Host "=== 3) 打开“添加下载任务”对话框，点“确定并下载” ==="
 [W]::Click($hwnd, 1500)
 Start-Sleep -Milliseconds 600
-$th = Get-TaskHwnd
+$th = Get-TaskHwnd $hwnd
 if ($th -eq [IntPtr]::Zero) {
   Write-Host '!! 添加下载任务对话框未打开'
 } else {
@@ -754,7 +781,7 @@ if ($ProbeTest) {
     function Get-Rows8 { $m = Get-MainIds8; if ($m.ContainsKey(1017)) { return [int][W]::Send($m[1017], $LVM_GETITEMCOUNT, 0, 0) }; return 0 }
     [W]::Click($hwnd8, 1500)
     Start-Sleep -Milliseconds 700
-    $td = Get-TaskHwnd
+    $td = Get-TaskHwnd $hwnd8
     Check ($td -ne [IntPtr]::Zero) '检测资源：添加下载任务对话框能打开'
     if ($td -ne [IntPtr]::Zero) {
       $tdIds = @{}
@@ -792,7 +819,7 @@ if ($ProbeTest) {
       if ($box -ne [IntPtr]::Zero) { [W]::PostMessageW($box, 0x0111, [IntPtr]1, [IntPtr]::Zero) | Out-Null }  # IDOK
       Start-Sleep -Milliseconds 700
       $rows9 = Get-Rows8
-      $dlgStillOpen = ([W]::FindWindowW('AmdlAddTaskWindowClass', '添加下载任务') -ne [IntPtr]::Zero)
+      $dlgStillOpen = ((Get-TaskHwnd $hwnd8) -ne [IntPtr]::Zero)
       "  一个都没勾时点【确定并下载】: 弹提示框=$($box -ne [IntPtr]::Zero)  对话框还开着=$dlgStillOpen  主列表行数=$rows9  (期望 True True 0)"
       Check (($box -ne [IntPtr]::Zero) -and $dlgStillOpen -and $rows9 -eq 0) '检测资源：一个都没勾时不会开始下载（提示后留在对话框里）'
       # 全选 → 确定 → 按检测结果建任务
@@ -896,6 +923,107 @@ if ($ResolveRowTest) {
   Check (-not $parsingInSummary) '解析：汇总行任何一拍都没有“正在解析”'
   Check ($lastRows -ge 1) '解析：任务失败后那一行还在列表里（状态列改成“解析失败”）'
   Check ($p9.ExitCode -eq 1) '解析：解析不出文件时退出码 1'
+}
+if ($LangTest) {
+  Write-Host '=== 12) 界面多语言（-LangTest）：英文界面 → 设置里切回中文立即生效 ==='
+  $lg = Join-Path $Tmp 'lang'
+  Remove-Item $lg -Recurse -Force -ErrorAction SilentlyContinue
+  # 安装包带的 lang\*.ini 就是这么来的：--dump-lang 从内置词条表导出
+  $pd = Start-Process -FilePath $Exe -ArgumentList @('--dump-lang', $lg) -Wait -PassThru
+  $zhIni = Join-Path $lg 'zh-CN.ini'
+  $enIni = Join-Path $lg 'en-US.ini'
+  Check ($pd.ExitCode -eq 0 -and (Test-Path $zhIni) -and (Test-Path $enIni)) '多语言：--dump-lang 导出了 lang\zh-CN.ini + lang\en-US.ini'
+  $enText = if (Test-Path $enIni) { Get-Content $enIni -Encoding UTF8 -Raw } else { '' }
+  Check ($enText -match 'app\.title = AI Model Multi-Site Downloader' -and $enText -match 'main\.idle = No models added yet') '多语言：导出的 en-US.ini 里是英文词条'
+
+  # 英文界面：--init 时带上 --lang en-US，ini 里就应该写着 language = en-US
+  $lgTmp = Join-Path $Tmp 'langdl'
+  Remove-Item $lgTmp -Recurse -Force -ErrorAction SilentlyContinue
+  $lgCfg = Join-Path $Tmp 'lang-en.ini'
+  $pi = Start-Process -FilePath $Exe -ArgumentList @('--init', '--config', $lgCfg, '-o', $lgTmp, '--lang', 'en-US') -Wait -PassThru
+  $iniText = if (Test-Path $lgCfg) { Get-Content $lgCfg -Encoding UTF8 -Raw } else { '' }
+  Check ($pi.ExitCode -eq 0 -and $iniText -match '(?m)^language = en-US') '多语言：--init --lang en-US 写出的 settings.ini 里 language = en-US'
+
+  $pl = Start-Process -FilePath $Exe -ArgumentList @('--config', $lgCfg) -PassThru
+  $hl = Wait-MainHwnd $pl 15
+  if ($hl -eq [IntPtr]::Zero) {
+    Write-Host '!! 英文界面主窗口没出来'; Check $false '多语言：英文界面能启动'
+  } else {
+    Start-Sleep -Milliseconds 600
+    $titleL = [W]::Txt($hl)
+    "  主窗口标题: [$titleL]"
+    Check ($titleL -eq 'AI Model Multi-Site Downloader') '多语言：主窗口标题是英文'
+    $idsL = @{}
+    foreach ($k in (Get-Kids $hl)) { if ($k.Id -gt 0) { $idsL[$k.Id] = $k.H } }
+    $sumL = if ($idsL.ContainsKey(1028)) { [W]::Txt($idsL[1028]) } else { '(无汇总行)' }
+    $addL = if ($idsL.ContainsKey(1500)) { [W]::Txt($idsL[1500]) } else { '(无按钮)' }
+    $browseL = if ($idsL.ContainsKey(1003)) { [W]::Txt($idsL[1003]) } else { '(无按钮)' }
+    $stopL = if ($idsL.ContainsKey(1400)) { [W]::Txt($idsL[1400]) } else { '(无按钮)' }
+    "  汇总行=[$sumL]  1500=[$addL]  1003=[$browseL]  1400=[$stopL]"
+    Check ($sumL -eq 'No models added yet') '多语言：汇总行是英文（No models added yet）'
+    Check ($addL -eq '+ Add download task') '多语言：添加任务按钮是英文'
+    Check ($browseL -eq 'Browse…') '多语言：浏览按钮是英文'
+    Check ($stopL -eq 'Stop') '多语言：停止按钮是英文'
+
+    # 添加下载任务对话框：标题 / 提示 / 全选按钮
+    [W]::Click($hl, 1500)
+    Start-Sleep -Milliseconds 700
+    $thL = Get-TaskHwnd $hl
+    if ($thL -eq [IntPtr]::Zero) { Check $false '多语言：任务对话框打开了' }
+    else {
+      $titleT = [W]::Txt($thL)
+      $tIds = @{}
+      foreach ($k in (Get-Kids $thL)) { if ($k.Id -gt 0) { $tIds[$k.Id] = $k.H } }
+      $probeL = if ($tIds.ContainsKey(1506)) { [W]::Txt($tIds[1506]) } else { '(无按钮)' }
+      $allL = if ($tIds.ContainsKey(1509)) { [W]::Txt($tIds[1509]) } else { '(无按钮)' }
+      $okL = if ($tIds.ContainsKey(1503)) { [W]::Txt($tIds[1503]) } else { '(无按钮)' }
+      "  任务对话框标题=[$titleT]  1506=[$probeL]  1509=[$allL]  1503=[$okL]"
+      Check ($titleT -eq 'Add Download Task') '多语言：任务对话框标题是英文'
+      Check ($probeL -eq 'Probe' -and $allL -eq 'Select all' -and $okL -eq 'Download') '多语言：检测/全选/确定并下载 都是英文'
+      [W]::Click($thL, 1504)
+      Start-Sleep -Milliseconds 400
+    }
+
+    # 设置窗口：标题、标签、语言下拉框（1513）里切到“中文”，点确定 → 界面立刻变中文
+    $shL = Open-Settings $hl
+    if ($shL -eq [IntPtr]::Zero) { Check $false '多语言：设置窗口打开了' }
+    else {
+      $titleS = [W]::Txt($shL)
+      $sIds = @{}
+      foreach ($k in (Get-Kids $shL)) { if ($k.Id -gt 0) { $sIds[$k.Id] = $k.H } }
+      $threadsL = if ($sIds.ContainsKey(1022)) { [W]::Txt($sIds[1022]) } else { '(无标签)' }
+      $langLbl = if ($sIds.ContainsKey(1514)) { [W]::Txt($sIds[1514]) } else { '(无标签)' }
+      $okS = if ($sIds.ContainsKey(1450)) { [W]::Txt($sIds[1450]) } else { '(无按钮)' }
+      "  设置窗口标题=[$titleS]  1022=[$threadsL]  1514=[$langLbl]  1450=[$okS]"
+      Check ($titleS -eq 'Settings') '多语言：设置窗口标题是英文'
+      Check ($threadsL -eq 'Threads' -and $langLbl -eq 'Language' -and $okS -eq 'OK') '多语言：设置窗口的标签/按钮是英文'
+      Check ($sIds.ContainsKey(1513)) '多语言：设置窗口有语言下拉框（1513）'
+      if ($sIds.ContainsKey(1513)) {
+        $nLang = [int][W]::Send($sIds[1513], 0x0146, 0, 0)   # CB_GETCOUNT
+        "  下拉框条目数=$nLang（中文/English 至少 3 项：自动 + 两门语言）"
+        Check ($nLang -ge 3) '多语言：语言下拉框至少有 自动/中文/English 三项'
+        [W]::Send($sIds[1513], 0x014E, 1, 0) | Out-Null        # CB_SETCURSEL = 1 (zh-CN)
+        Start-Sleep -Milliseconds 200
+        [W]::Click($shL, 1450)                                 # 确定
+        Start-Sleep -Milliseconds 800
+      }
+    }
+    Start-Sleep -Milliseconds 400
+    $titleZ = [W]::Txt($hl)
+    $idsZ = @{}
+    foreach ($k in (Get-Kids $hl)) { if ($k.Id -gt 0) { $idsZ[$k.Id] = $k.H } }
+    $sumZ = if ($idsZ.ContainsKey(1028)) { [W]::Txt($idsZ[1028]) } else { '(无汇总行)' }
+    $addZ = if ($idsZ.ContainsKey(1500)) { [W]::Txt($idsZ[1500]) } else { '(无按钮)' }
+    "  切回中文后 标题=[$titleZ]  汇总行=[$sumZ]  1500=[$addZ]"
+    Check ($titleZ -eq 'AI 模型多站点分块下载器') '多语言：设置里选中文后主窗口标题立刻变中文（不用重启）'
+    Check ($sumZ -eq '尚未添加模型') '多语言：切回中文后汇总行立刻变中文'
+    Check ($addZ -eq '+ 添加下载任务') '多语言：切回中文后按钮文字立刻变中文'
+    $iniAfter = if (Test-Path $lgCfg) { Get-Content $lgCfg -Encoding UTF8 -Raw } else { '' }
+    Check ($iniAfter -match '(?m)^language = zh-CN') '多语言：选中文后自动保存到 settings.ini（language = zh-CN）'
+    [W]::PostMessageW($hl, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # WM_CLOSE
+    if (-not $pl.WaitForExit(20000)) { Stop-Process -Id $pl.Id -Force }
+    "  退出码=$($pl.ExitCode)"
+  }
 }
 Write-Host '--- GUI 日志文件 ---'
 if (Test-Path "$Tmp\download.log") { Get-Content "$Tmp\download.log" -Encoding UTF8 | Select-Object -Last 14 }
