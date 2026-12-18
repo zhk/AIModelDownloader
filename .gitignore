@@ -1,6 +1,7 @@
 build/
 build_cmake/
 build_clang/
+build_installer/
 out/
 *.obj
 *.pdb
